@@ -30,6 +30,17 @@ import {
 import { pong } from "../src/games/pong/engine";
 import { racing, LAPS, TRACK_PATH, type RacingInput, type RacingWorld } from "../src/games/racing/engine";
 import { snake, COLS, DIRS, ROWS, WIN_ROUNDS, type Dir, type SnakeInput, type SnakeWorld } from "../src/games/snake/engine";
+import {
+  soccer,
+  CY as SOCCER_CY,
+  FIELD_H as SOCCER_H,
+  GOAL_LINE_L,
+  GOAL_LINE_R,
+  MATCH_TICKS as SOCCER_MATCH_TICKS,
+  WIN_SCORE as SOCCER_WIN,
+  type SoccerInput,
+  type SoccerWorld,
+} from "../src/games/soccer/engine";
 import { spacewar, type SpacewarInput, type SpacewarWorld } from "../src/games/spacewar/engine";
 import { tanks, type TanksInput, type TanksWorld } from "../src/games/tanks/engine";
 import {
@@ -376,6 +387,53 @@ function bomberRaider(world: BomberWorld, seat: Seat, tick: number): BomberInput
   return input;
 }
 
+/**
+ * Derby: a striker that will not shove the ball from the wrong side. It swings
+ * round to the far side of the ball first, then drives through it at the goal,
+ * spending boost only once it is lined up. Two cars nose to nose over the ball
+ * is a stable standoff, so a stalled car backs off and comes again — the seats
+ * take turns at it, or they would simply reverse in unison into the same
+ * standoff a car length further apart.
+ */
+function soccerStriker(world: SoccerWorld, seat: Seat, tick: number): SoccerInput {
+  const car = world.cars[seat];
+  const ball = world.ball;
+  const goalX = seat === 0 ? GOAL_LINE_R : GOAL_LINE_L;
+
+  const stuck = car.vx * car.vx + car.vy * car.vy < 30 * 30;
+  if (stuck && (tick + seat * 70) % 140 < 70) {
+    return { throttle: -1, steer: seat === 0 ? 1 : -1, boost: false };
+  }
+
+  // The shooting line: from the ball toward the mouth being attacked.
+  const sx = goalX - ball.x;
+  const sy = SOCCER_CY - ball.y;
+  const slen = Math.sqrt(sx * sx + sy * sy) || 1;
+  const ux = sx / slen;
+  const uy = sy / slen;
+
+  // Behind the ball on that line means drive through it; otherwise swing round
+  // to get there. The staging point is kept on the pitch, so a ball sitting on
+  // the boards is still approachable instead of luring the car into a wall.
+  const behind = (car.x - ball.x) * ux + (car.y - ball.y) * uy < -18;
+  const aimX = behind
+    ? ball.x + ux * 26
+    : Math.max(GOAL_LINE_L + 30, Math.min(GOAL_LINE_R - 30, ball.x - ux * 95));
+  const aimY = behind
+    ? ball.y + uy * 26
+    : Math.max(30, Math.min(SOCCER_H - 30, ball.y - uy * 95));
+
+  let delta = Math.atan2(aimY - car.y, aimX - car.x) - car.heading;
+  while (delta > Math.PI) delta -= Math.PI * 2;
+  while (delta < -Math.PI) delta += Math.PI * 2;
+
+  const steer = Math.max(-1, Math.min(1, delta * 2.4));
+  const speed = Math.sqrt(car.vx * car.vx + car.vy * car.vy);
+  // Nose pointing the wrong way with no speed on means backing out, not grinding.
+  const throttle = Math.abs(delta) > 2.1 && speed < 40 ? -1 : 1;
+  return { throttle, steer, boost: behind && Math.abs(delta) < 0.3 };
+}
+
 async function main() {
   console.log("[1mRealtime engine simulation checks[0m");
 
@@ -598,6 +656,34 @@ async function main() {
     check("bomber: sudden death ends a stalemate", bomber.result(world).over);
     check("bomber: the walls actually closed", w.closing > 0, String(w.closing));
     console.log(`     (crushed in ${ticks} ticks · ${(ticks / 60).toFixed(1)}s)`);
+  }
+
+  console.log("\n[1mDerby[0m");
+  checkDeterminism("soccer", soccer, soccerStriker, 900);
+  checkPurity("soccer", soccer, soccerStriker);
+  {
+    const { world, ticks } = run(soccer, 4242, 60 * 60 * 6, soccerStriker);
+    const result = soccer.result(world);
+    const w = world as SoccerWorld;
+    check("soccer: a match reaches a result", result.over, JSON.stringify(result));
+    check(
+      "soccer: goals were actually scored",
+      w.scores[0] + w.scores[1] > 0,
+      JSON.stringify(w.scores)
+    );
+    check(
+      "soccer: a side actually won it, rather than timing out level",
+      result.over && result.winner !== null,
+      JSON.stringify({ result, scores: w.scores })
+    );
+    check(
+      "soccer: it ended on the target score or the clock, not by freezing",
+      Math.max(w.scores[0], w.scores[1]) >= SOCCER_WIN || w.clock >= SOCCER_MATCH_TICKS,
+      JSON.stringify({ scores: w.scores, clock: w.clock })
+    );
+    console.log(
+      `     (${w.scores[0]}–${w.scores[1]} in ${ticks} ticks · ${(ticks / 60).toFixed(1)}s)`
+    );
   }
 
   console.log(

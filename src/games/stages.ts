@@ -24,6 +24,7 @@ export const STAGES: Record<string, AnyStage> = {
   snake: stage(() => import("./snake/Stage") as never),
   volley: stage(() => import("./volley/Stage") as never),
   bomber: stage(() => import("./bomber/Stage") as never),
+  soccer: stage(() => import("./soccer/Stage") as never),
 };
 
 export function getStage(gameId: string): AnyStage | undefined {
