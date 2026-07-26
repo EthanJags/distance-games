@@ -48,7 +48,6 @@ export default function PlatformerStage({
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
 
   const heldRef = useRef<Held>({ left: false, right: false, jump: false, shoot: false });
-  const aimRef = useRef({ x: seat === 0 ? FIELD_W - 260 : 260, y: 470 });
   const viewRef = useRef<View>({ scale: 1, ox: 0, oy: 0 });
   const resizeRef = useRef(true);
 
@@ -76,10 +75,15 @@ export default function PlatformerStage({
           held.right = down;
           break;
         case "ArrowUp":
-        case "Space":
         case "KeyW":
           if (e.code !== "KeyW") e.preventDefault();
           held.jump = down;
+          break;
+        // Space is the trigger. It always preventDefaults — otherwise the
+        // browser scrolls the page on every shot.
+        case "Space":
+          e.preventDefault();
+          held.shoot = down;
           break;
         case "ArrowDown":
           e.preventDefault();
@@ -98,63 +102,23 @@ export default function PlatformerStage({
     };
     const onKeyUp = (e: KeyboardEvent) => onKey(e, false);
 
-    const toField = (clientX: number, clientY: number) => {
-      const canvas = canvasRef.current;
-      if (!canvas) return;
-      const rect = canvas.getBoundingClientRect();
-      const { scale, ox, oy } = viewRef.current;
-      if (scale <= 0) return;
-      // Undo the letterbox offset *and* the fit scale — offsetX alone is wrong.
-      const x = (clientX - rect.left - ox) / scale;
-      const y = (clientY - rect.top - oy) / scale;
-      aimRef.current = {
-        x: Math.max(0, Math.min(FIELD_W, x)),
-        y: Math.max(0, Math.min(FIELD_H, y)),
-      };
-    };
-
-    const onMove = (e: MouseEvent) => toField(e.clientX, e.clientY);
-    const onDown = (e: MouseEvent) => {
-      if (e.button !== 0) return;
-      toField(e.clientX, e.clientY);
-      held.shoot = true;
-    };
-    const onUp = (e: MouseEvent) => {
-      if (e.button === 0) held.shoot = false;
-    };
-    const onTouch = (e: TouchEvent) => {
-      const t = e.touches[0];
-      if (t) toField(t.clientX, t.clientY);
-    };
+    // Releasing every key on blur stops a held direction from sticking when the
+    // window loses focus mid-run.
     const onBlur = () => {
       held.left = false;
       held.right = false;
       held.jump = false;
       held.shoot = false;
     };
-    const onContextMenu = (e: MouseEvent) => e.preventDefault();
 
-    const canvas = canvasRef.current;
     window.addEventListener("keydown", onKeyDown);
     window.addEventListener("keyup", onKeyUp);
-    window.addEventListener("mousemove", onMove);
-    window.addEventListener("mouseup", onUp);
     window.addEventListener("blur", onBlur);
-    canvas?.addEventListener("mousedown", onDown);
-    canvas?.addEventListener("contextmenu", onContextMenu);
-    canvas?.addEventListener("touchmove", onTouch, { passive: true });
-    canvas?.addEventListener("touchstart", onTouch, { passive: true });
 
     return () => {
       window.removeEventListener("keydown", onKeyDown);
       window.removeEventListener("keyup", onKeyUp);
-      window.removeEventListener("mousemove", onMove);
-      window.removeEventListener("mouseup", onUp);
       window.removeEventListener("blur", onBlur);
-      canvas?.removeEventListener("mousedown", onDown);
-      canvas?.removeEventListener("contextmenu", onContextMenu);
-      canvas?.removeEventListener("touchmove", onTouch);
-      canvas?.removeEventListener("touchstart", onTouch);
     };
   }, []);
 
@@ -222,24 +186,14 @@ export default function PlatformerStage({
       const cx = f.x + PLAYER_W / 2;
       const cy = f.y + PLAYER_H / 2 - 2;
 
-      let dx = f.aimX - cx;
-      let dy = f.aimY - cy;
-      const len = Math.sqrt(dx * dx + dy * dy);
-      if (len < 0.001) {
-        dx = f.facing;
-        dy = 0;
-      } else {
-        dx /= len;
-        dy /= len;
-      }
-
-      // Barrel first, so the body sits on top of its root.
+      // Barrel first, so the body sits on top of its root. It lies flat along
+      // `facing` because that is exactly where a shot goes.
       ctx.strokeStyle = INK;
       ctx.lineWidth = 5;
       ctx.lineCap = "butt";
       ctx.beginPath();
       ctx.moveTo(cx, cy);
-      ctx.lineTo(cx + dx * 24, cy + dy * 24);
+      ctx.lineTo(cx + f.facing * 24, cy);
       ctx.stroke();
 
       const blinking = f.invuln > 0 && tick % 10 < 5;
@@ -402,23 +356,6 @@ export default function PlatformerStage({
         else drawFighter(f, idx, world.tick);
       }
 
-      // Crosshair — my aim only, always ACCENT.
-      const aim = aimRef.current;
-      ctx.strokeStyle = ACCENT;
-      ctx.lineWidth = 2;
-      ctx.beginPath();
-      ctx.moveTo(aim.x - 13, aim.y);
-      ctx.lineTo(aim.x - 5, aim.y);
-      ctx.moveTo(aim.x + 5, aim.y);
-      ctx.lineTo(aim.x + 13, aim.y);
-      ctx.moveTo(aim.x, aim.y - 13);
-      ctx.lineTo(aim.x, aim.y - 5);
-      ctx.moveTo(aim.x, aim.y + 5);
-      ctx.lineTo(aim.x, aim.y + 13);
-      ctx.stroke();
-      ctx.fillStyle = ACCENT;
-      ctx.fillRect(aim.x - 1.5, aim.y - 1.5, 3, 3);
-
       drawHud(world);
 
       const hud = hudRef.current;
@@ -464,8 +401,6 @@ export default function PlatformerStage({
         right: held.right,
         jump: held.jump,
         shoot: held.shoot,
-        aimX: aim.x,
-        aimY: aim.y,
       });
     };
 
@@ -495,7 +430,7 @@ export default function PlatformerStage({
       <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1">
         <Eyebrow>Standoff</Eyebrow>
         <span className="text-xs text-[var(--muted)]">
-          A/D or ←/→ move · W, ↑ or space jump · mouse aims · click fires
+          A/D or ←/→ move · W or ↑ jumps · space fires where you face
         </span>
       </div>
 

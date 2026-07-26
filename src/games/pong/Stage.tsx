@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useRef } from "react";
+import { useEffect, useRef } from "react";
 import { Eyebrow, Panel, StatusLine } from "@/components/ui";
 import type { Seat, StageProps } from "@/games/types";
 import {
@@ -92,7 +92,7 @@ export default function PongStage({
   const hostRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
 
-  /** This browser's desired paddle position, 0..1. Mouse and keyboard both write it. */
+  /** This browser's desired paddle position, 0..1. Keyboard only. */
   const targetRef = useRef(0.5);
   const sentRef = useRef(-1);
   const keysRef = useRef({ up: false, down: false });
@@ -104,20 +104,8 @@ export default function PongStage({
   }, [seat, net, presence, result]);
 
   const opponentPresent = presence[0] && presence[1];
-  const playing = opponentPresent && !result.over;
 
-  /** Pointer client Y → normalised field position, undoing the letterbox. */
-  const trackPointer = useCallback((clientY: number) => {
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    const rect = canvas.getBoundingClientRect();
-    if (rect.height === 0) return;
-    const scale = Math.min(rect.width / FIELD_W, rect.height / FIELD_H);
-    const top = rect.top + (rect.height - FIELD_H * scale) / 2;
-    targetRef.current = clamp01((clientY - top) / (FIELD_H * scale));
-  }, []);
-
-  // --- keyboard fallback ---------------------------------------------------
+  // --- keyboard: the only way to steer -------------------------------------
   useEffect(() => {
     const isTyping = (target: EventTarget | null) =>
       target instanceof HTMLElement &&
@@ -183,7 +171,7 @@ export default function PongStage({
       const elapsed = last === 0 ? 0 : Math.min((now - last) / 1000, 0.1);
       last = now;
 
-      // --- input: keyboard nudges the same target the pointer writes --------
+      // --- input: held keys slide the target at a fixed rate ----------------
       const keys = keysRef.current;
       if (keys.up !== keys.down) {
         targetRef.current = clamp01(
@@ -369,7 +357,7 @@ export default function PongStage({
       ? result.winner === seat
         ? "You took the table"
         : "Your opponent took the table"
-      : "Move the mouse over the table to steer your paddle";
+      : "Steer your paddle with ↑ and ↓";
 
   return (
     <div className="mx-auto w-full max-w-[56rem]">
@@ -381,20 +369,18 @@ export default function PongStage({
         >
           <canvas
             ref={canvasRef}
-            aria-label={`Ping pong table. You are seat ${seat + 1}, ${
+            aria-label={`Pong table. You are seat ${seat + 1}, ${
               seat === 0 ? "red on the left" : "blue on the right"
-            }. Steer with the mouse or the up and down arrow keys.`}
+            }. Steer with the up and down arrow keys.`}
             role="img"
             className="block h-full w-full"
-            style={{ touchAction: "none", cursor: playing ? "none" : "default" }}
-            onPointerDown={(event) => trackPointer(event.clientY)}
-            onPointerMove={(event) => trackPointer(event.clientY)}
+            style={{ touchAction: "none" }}
           />
         </div>
       </Panel>
 
       <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
-        <Eyebrow>Mouse, touch, or ↑ ↓ keys</Eyebrow>
+        <Eyebrow>↑ ↓ or W / S to steer</Eyebrow>
         <Eyebrow>Hit off the paddle tip for a steeper return</Eyebrow>
       </div>
 

@@ -1,13 +1,13 @@
 "use client";
 
 import { useEffect, useState } from "react";
+import { AuthDialog, type AuthMode } from "@/components/AuthDialog";
 import { Button, Eyebrow } from "@/components/ui";
-import { signIn, signOut, signUp, useSession } from "@/lib/auth-client";
+import { useSession } from "@/lib/auth-client";
 
 /*
-  Accounts exist for one reason: to keep a record of games you've played.
-  Everything else about Distance Games stays open — no account is needed to
-  start, join, or finish a game, and this panel never blocks the board.
+  Your record. Signing in happens in the masthead dialog, not here — this
+  section only ever shows what's been played.
 
   Outcome colour deliberately avoids red and blue. Those two are seats and
   nothing else in this system, so a win is yellow (the attention colour) and a
@@ -31,10 +31,7 @@ const OUTCOME_STYLE: Record<Game["outcome"], string> = {
 };
 
 function formatDate(iso: string): string {
-  return new Date(iso).toLocaleDateString(undefined, {
-    month: "short",
-    day: "numeric",
-  });
+  return new Date(iso).toLocaleDateString(undefined, { month: "short", day: "numeric" });
 }
 
 function Stat({ label, value, strong }: { label: string; value: number; strong?: boolean }) {
@@ -53,12 +50,13 @@ function Stat({ label, value, strong }: { label: string; value: number; strong?:
 export function Account({ defaultName }: { defaultName: string }) {
   const { data: session, isPending } = useSession();
   const user = session?.user ?? null;
+  const [dialogOpen, setDialogOpen] = useState(false);
+  const [mode, setMode] = useState<AuthMode>("in");
 
-  const [mode, setMode] = useState<"in" | "up">("in");
-  const [email, setEmail] = useState("");
-  const [password, setPassword] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  function openWith(next: AuthMode) {
+    setMode(next);
+    setDialogOpen(true);
+  }
 
   /*
     History is stamped with the account it belongs to. Rendering is gated on
@@ -99,38 +97,6 @@ export function Account({ defaultName }: { defaultName: string }) {
   const summary = mine?.summary ?? null;
   const games = mine?.games ?? [];
 
-  async function submit(event: React.FormEvent) {
-    event.preventDefault();
-    setError(null);
-    setBusy(true);
-    try {
-      const result =
-        mode === "up"
-          ? await signUp.email({
-              email: email.trim(),
-              password,
-              name: defaultName.trim() || email.trim().split("@")[0] || "Player",
-            })
-          : await signIn.email({ email: email.trim(), password });
-
-      if (result.error) {
-        setError(result.error.message ?? "That didn't work — check your details.");
-        return;
-      }
-      setPassword("");
-    } catch {
-      setError("Could not reach the server. Try again.");
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  const field =
-    "w-full border-2 border-[var(--ink)] bg-[var(--card)] px-3 py-2.5 text-[var(--ink)] " +
-    "placeholder:text-[var(--muted)] focus:bg-[var(--accent-soft)]";
-
-  // ---- loading ------------------------------------------------------------
-
   if (isPending) {
     return <p className="eyebrow mt-7">Checking your session…</p>;
   }
@@ -140,83 +106,29 @@ export function Account({ defaultName }: { defaultName: string }) {
   if (!user) {
     return (
       <div className="mt-7 grid gap-8 md:grid-cols-12 md:items-start">
-        <form onSubmit={submit} className="flex flex-col gap-3 md:col-span-5">
-          <div className="flex gap-0">
-            {/* A two-state switch, not two buttons — the pressed half is filled. */}
-            {(["in", "up"] as const).map((m) => (
-              <button
-                key={m}
-                type="button"
-                onClick={() => {
-                  setMode(m);
-                  setError(null);
-                }}
-                aria-pressed={mode === m}
-                className={`press flex-1 border-2 border-[var(--ink)] px-3 py-2 text-sm font-semibold uppercase tracking-[0.12em] ${
-                  mode === m
-                    ? "bg-[var(--ink)] text-[var(--paper)]"
-                    : "bg-[var(--card)] text-[var(--ink)] hover:bg-[var(--accent)]"
-                } ${m === "up" ? "border-l-0" : ""}`}
-              >
-                {m === "in" ? "Sign in" : "Create account"}
-              </button>
-            ))}
-          </div>
-
-          <label className="eyebrow block text-[var(--ink)]" htmlFor="account-email">
-            Email
-          </label>
-          <input
-            id="account-email"
-            type="email"
-            autoComplete="email"
-            required
-            value={email}
-            onChange={(e) => setEmail(e.target.value)}
-            placeholder="you@example.com"
-            className={`-mt-2 ${field}`}
-          />
-
-          <label className="eyebrow block text-[var(--ink)]" htmlFor="account-password">
-            Password
-          </label>
-          <input
-            id="account-password"
-            type="password"
-            autoComplete={mode === "up" ? "new-password" : "current-password"}
-            required
-            minLength={8}
-            value={password}
-            onChange={(e) => setPassword(e.target.value)}
-            placeholder={mode === "up" ? "At least 8 characters" : "••••••••"}
-            className={`-mt-2 ${field}`}
-          />
-
-          <div className="mt-1">
-            <Button type="submit" disabled={busy}>
-              {busy ? "Working…" : mode === "up" ? "Create account" : "Sign in"}
-            </Button>
-          </div>
-
-          {error ? (
-            <p role="alert">
-              <span className="inline-block bg-[var(--p0)] px-3 py-1.5 text-sm font-medium text-white">
-                {error}
-              </span>
-            </p>
-          ) : null}
-        </form>
-
-        <div className="md:col-span-6 md:col-start-7">
+        <div className="md:col-span-6">
           <p className="max-w-[46ch] text-[1.0625rem] leading-[1.65] text-[var(--muted)]">
             Sign in and every finished game gets saved to your record — what you played, who
             against, and how it went.
           </p>
-          <p className="mt-4 max-w-[46ch] text-sm leading-[1.6] text-[var(--muted)]">
-            You never need an account to play. Games work exactly the same without one; signing in
-            only adds the history.
-          </p>
+          <div className="mt-5 flex flex-wrap gap-3">
+            <Button variant="ghost" onClick={() => openWith("in")}>
+              Log in
+            </Button>
+            <Button onClick={() => openWith("up")}>Sign up</Button>
+          </div>
         </div>
+        <p className="max-w-[42ch] text-sm leading-[1.6] text-[var(--muted)] md:col-span-5 md:col-start-8">
+          You never need an account to play. Games work exactly the same without one; signing in
+          only adds the history.
+        </p>
+        <AuthDialog
+          open={dialogOpen}
+          onClose={() => setDialogOpen(false)}
+          mode={mode}
+          onModeChange={setMode}
+          defaultName={defaultName}
+        />
       </div>
     );
   }
@@ -225,22 +137,7 @@ export function Account({ defaultName }: { defaultName: string }) {
 
   return (
     <div className="mt-7">
-      <div className="flex flex-wrap items-center justify-between gap-4 border-b-2 border-[var(--ink)] pb-4">
-        <div className="min-w-0">
-          <Eyebrow>Signed in as</Eyebrow>
-          <p className="display mt-1 truncate text-2xl leading-none">{user.name || user.email}</p>
-        </div>
-        <Button
-          variant="ghost"
-          onClick={() => {
-            void signOut();
-          }}
-        >
-          Sign out
-        </Button>
-      </div>
-
-      <div className="mt-6 grid grid-cols-2 gap-3 sm:grid-cols-4">
+      <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
         <Stat label="Played" value={summary?.played ?? 0} />
         <Stat label="Won" value={summary?.wins ?? 0} strong />
         <Stat label="Lost" value={summary?.losses ?? 0} />

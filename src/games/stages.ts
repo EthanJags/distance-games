@@ -18,6 +18,12 @@ export const STAGES: Record<string, AnyStage> = {
   pong: stage(() => import("./pong/Stage") as never),
   racing: stage(() => import("./racing/Stage") as never),
   platformer: stage(() => import("./platformer/Stage") as never),
+  tanks: stage(() => import("./tanks/Stage") as never),
+  spacewar: stage(() => import("./spacewar/Stage") as never),
+  missiles: stage(() => import("./missiles/Stage") as never),
+  snake: stage(() => import("./snake/Stage") as never),
+  volley: stage(() => import("./volley/Stage") as never),
+  bomber: stage(() => import("./bomber/Stage") as never),
 };
 
 export function getStage(gameId: string): AnyStage | undefined {

@@ -9,9 +9,38 @@
  *
  *   pnpm sim
  */
+import {
+  bomber,
+  cellOf as bomberCellOf,
+  isOpen as bomberIsOpen,
+  type BomberInput,
+  type BomberWorld,
+} from "../src/games/bomber/engine";
 import { platformer } from "../src/games/platformer/engine";
+import {
+  missiles,
+  ATTACK_COST,
+  CITY_H,
+  GROUND_Y,
+  INTERCEPT_COST,
+  standing,
+  type MissilesInput,
+  type MissilesWorld,
+} from "../src/games/missiles/engine";
 import { pong } from "../src/games/pong/engine";
 import { racing, LAPS, TRACK_PATH, type RacingInput, type RacingWorld } from "../src/games/racing/engine";
+import { snake, COLS, DIRS, ROWS, WIN_ROUNDS, type Dir, type SnakeInput, type SnakeWorld } from "../src/games/snake/engine";
+import { spacewar, type SpacewarInput, type SpacewarWorld } from "../src/games/spacewar/engine";
+import { tanks, type TanksInput, type TanksWorld } from "../src/games/tanks/engine";
+import {
+  volley,
+  FIELD_W as VOLLEY_W,
+  FLOOR_Y,
+  SLIME_R,
+  WIN_SCORE as VOLLEY_WIN,
+  type VolleyInput,
+  type VolleyWorld,
+} from "../src/games/volley/engine";
 import type { PlatformerInput, PlatformerWorld } from "../src/games/platformer/engine";
 import type { PongInput, PongWorld } from "../src/games/pong/engine";
 import type { RealtimeGameDef, Seat } from "../src/games/types";
@@ -124,24 +153,233 @@ function racingAutopilot(world: RacingWorld, seat: Seat): RacingInput {
   return { throttle, steer, brake: false };
 }
 
-/** Platformer: both fighters stand still and shoot at each other until one is out. */
+/**
+ * Platformer: both fighters walk toward each other with the trigger held.
+ * Shots go where you face, so closing the distance is also how you aim.
+ */
 function platformerDuel(world: PlatformerWorld, seat: Seat): PlatformerInput {
   const me = world.fighters[seat];
   const them = world.fighters[seat === 0 ? 1 : 0];
+  const toward = them.x > me.x;
   return {
-    left: false,
-    right: false,
+    left: !toward,
+    right: toward,
     jump: false,
     shoot: true,
-    aimX: them.x + 10 - me.x + me.x,
-    aimY: them.y + 10,
   };
+}
+
+/**
+ * Tanks: both crews drive at each other with the turret laid on the opponent
+ * and the trigger down. Seat 1 offsets its hull so it circles instead of
+ * charging, and holds fire one tick in three — the arena is mirrored about the
+ * centre line, so two identical bots move in lockstep, trade point-blank shots
+ * on the same tick and settle every match as a draw.
+ */
+function tanksDuel(world: TanksWorld, seat: Seat, tick: number): TanksInput {
+  const me = world.tanks[seat];
+  const them = world.tanks[seat === 0 ? 1 : 0];
+  const bearing = Math.atan2(them.y - me.y, them.x - me.x);
+  // Seat 1 leads its hull off the bearing, so it orbits rather than rams.
+  let delta = bearing + (seat === 0 ? 0 : 0.9) - me.hull;
+  while (delta > Math.PI) delta -= Math.PI * 2;
+  while (delta < -Math.PI) delta += Math.PI * 2;
+  return {
+    turn: Math.max(-1, Math.min(1, delta * 3)),
+    drive: 1,
+    aim: bearing,
+    fire: seat === 0 || tick % 3 !== 0,
+  };
+}
+
+/**
+ * Orbit: seat 0 coasts the circular orbit it opened in and keeps the trigger
+ * down; seat 1 burns retrograde until it has no orbital velocity left and falls
+ * into the star. Killing your own speed is the one manoeuvre that reliably ends
+ * a match in bounded ticks, which is all this check needs of it.
+ */
+function spacewarDuel(world: SpacewarWorld, seat: Seat): SpacewarInput {
+  const coast = { left: false, right: false, thrust: false, fire: false, hyper: false };
+  if (seat === 0) return { ...coast, fire: true };
+
+  const s = world.ships[1];
+  if (s.respawn > 0) return coast;
+
+  const speed = Math.sqrt(s.vx * s.vx + s.vy * s.vy);
+  if (speed < 4) return { ...coast, thrust: true };
+
+  let delta = Math.atan2(-s.vy, -s.vx) - s.heading;
+  while (delta > Math.PI) delta -= Math.PI * 2;
+  while (delta < -Math.PI) delta += Math.PI * 2;
+
+  return {
+    left: delta < -0.04,
+    right: delta > 0.04,
+    thrust: Math.abs(delta) < 0.25,
+    fire: false,
+    hyper: false,
+  };
+}
+
+/**
+ * Salvo: an asymmetric pair, because two equal bots stalemate into the timeout.
+ * Seat 0 walks the enemy row with warheads; seat 1 throws every shell it has at
+ * empty sky over its own corner. Both press only when the silo is ready, which
+ * is also the button edge the engine launches on.
+ */
+function missilesDuel(world: MissilesWorld, seat: Seat): MissilesInput {
+  const battery = world.batteries[seat];
+  const ready = battery.cooldown === 0;
+
+  if (seat === 0) {
+    const target = world.cities[1].find((c) => c.alive) ?? world.cities[1][0];
+    return {
+      aimX: target.x,
+      aimY: GROUND_Y - CITY_H / 2,
+      attack: ready && battery.ammo >= ATTACK_COST,
+      intercept: false,
+    };
+  }
+  return {
+    aimX: 120,
+    aimY: 80,
+    attack: false,
+    intercept: ready && battery.ammo >= INTERCEPT_COST,
+  };
+}
+
+/**
+ * Snake: a greedy pellet-seeker. It heads for whichever pellet it would reach
+ * first, refuses any cell that will still be body after this step, and treats
+ * the cells the other head could enter as off-limits — a mutual kill scores
+ * nobody, so a bot that ignores them draws all day. When nothing is safe it
+ * relaxes that second rule and takes its chances.
+ */
+function snakeSeeker(world: SnakeWorld, seat: Seat): SnakeInput {
+  const me = world.snakes[seat];
+  const them = world.snakes[seat === 0 ? 1 : 0];
+  if (!me.alive || world.intermission > 0) return { dir: null, round: world.round };
+
+  const head = me.body[0];
+  const cell = (x: number, y: number) => y * COLS + x;
+
+  // Bodies, minus any tail that is about to move on.
+  const bodies = new Set<number>();
+  for (const s of world.snakes) {
+    const upto = s.grow > 0 ? s.body.length : s.body.length - 1;
+    for (let i = 0; i < upto; i++) bodies.add(cell(s.body[i].x, s.body[i].y));
+  }
+  const contested = new Set<number>();
+  for (const d of [0, 1, 2, 3] as Dir[]) {
+    if (d === (them.dir + 2) % 4) continue;
+    contested.add(cell(them.body[0].x + DIRS[d].x, them.body[0].y + DIRS[d].y));
+  }
+
+  const open = (d: Dir, avoidHead: boolean): boolean => {
+    const nx = head.x + DIRS[d].x;
+    const ny = head.y + DIRS[d].y;
+    if (nx < 0 || ny < 0 || nx >= COLS || ny >= ROWS) return false;
+    if (bodies.has(cell(nx, ny))) return false;
+    return !(avoidHead && contested.has(cell(nx, ny)));
+  };
+
+  // Chase the pellet you would reach first; a race you lose is a wasted trip.
+  let target = head;
+  let best = Infinity;
+  for (const p of world.pellets) {
+    const mine = Math.abs(p.x - head.x) + Math.abs(p.y - head.y);
+    const theirs = Math.abs(p.x - them.body[0].x) + Math.abs(p.y - them.body[0].y);
+    const cost = mine + (mine > theirs ? 12 : 0);
+    if (cost < best) {
+      best = cost;
+      target = p;
+    }
+  }
+
+  const dx = target.x - head.x;
+  const dy = target.y - head.y;
+  const wishes: Dir[] = [];
+  if (Math.abs(dx) >= Math.abs(dy)) {
+    if (dx !== 0) wishes.push(dx > 0 ? 0 : 2);
+    if (dy !== 0) wishes.push(dy > 0 ? 1 : 3);
+  } else {
+    if (dy !== 0) wishes.push(dy > 0 ? 1 : 3);
+    if (dx !== 0) wishes.push(dx > 0 ? 0 : 2);
+  }
+  // Then anything at all that keeps it alive, preferring to hold its line.
+  for (const d of [me.dir, 0, 1, 2, 3] as Dir[]) if (!wishes.includes(d)) wishes.push(d);
+
+  for (const avoidHead of [true, false]) {
+    for (const d of wishes) {
+      if (d === (me.dir + 2) % 4) continue;
+      if (open(d, avoidHead)) return { dir: d, round: world.round };
+    }
+  }
+  return { dir: null, round: world.round };
+}
+
+/**
+ * Volley: each slime tracks the ball while it is on their half and drifts back
+ * to the middle when it is not, jumping once the ball is overhead and low
+ * enough to reach. Crude, but it sustains rallies — which is what the floor,
+ * the stalemate timeout and the win condition all need exercised.
+ */
+function volleyRally(world: VolleyWorld, seat: Seat): VolleyInput {
+  const me = world.slimes[seat];
+  const ball = world.ball;
+  const onMyHalf = seat === 0 ? ball.x < VOLLEY_W / 2 : ball.x >= VOLLEY_W / 2;
+  const target = onMyHalf ? ball.x : VOLLEY_W * (seat === 0 ? 0.25 : 0.75);
+  const dx = target - me.x;
+  return {
+    left: dx < -8,
+    right: dx > 8,
+    jump: onMyHalf && Math.abs(dx) < SLIME_R && ball.y > FLOOR_Y - 300,
+  };
+}
+
+const BOMBER_DIRS: readonly [number, number][] = [
+  [0, -1],
+  [1, 0],
+  [0, 1],
+  [-1, 0],
+];
+
+/**
+ * Fuse: a raider. It takes the first open direction from a rotating start, so
+ * it never wedges itself on a pillar, and lays a bomb on a fixed beat. The two
+ * seats keep different beats, so they walk into their own crosses at different
+ * rates and a winner falls out — the closing walls are only the backstop.
+ */
+function bomberRaider(world: BomberWorld, seat: Seat, tick: number): BomberInput {
+  const me = world.bombers[seat];
+  const input: BomberInput = { up: false, down: false, left: false, right: false, drop: false };
+  if (me.respawn > 0) return input;
+
+  const cx = bomberCellOf(me.x);
+  const cy = bomberCellOf(me.y);
+  const turn = Math.floor(tick / 21) + seat * 2 + me.deaths;
+  for (let i = 0; i < 4; i++) {
+    const [dx, dy] = BOMBER_DIRS[(turn + i) % 4];
+    const nx = cx + dx;
+    const ny = cy + dy;
+    if (!bomberIsOpen(world, nx, ny)) continue;
+    // Not walking into a live blast is the only self-preservation it has.
+    if (world.flames.some((f) => f.cx === nx && f.cy === ny)) continue;
+    if (dx > 0) input.right = true;
+    else if (dx < 0) input.left = true;
+    else if (dy > 0) input.down = true;
+    else input.up = true;
+    break;
+  }
+
+  input.drop = tick % (seat === 0 ? 37 : 53) === 0;
+  return input;
 }
 
 async function main() {
   console.log("[1mRealtime engine simulation checks[0m");
 
-  console.log("\n[1mPing Pong[0m");
+  console.log("\n[1mPong[0m");
   checkDeterminism("pong", pong, pongIdle, 900);
   checkPurity("pong", pong, pongIdle);
   {
@@ -197,6 +435,169 @@ async function main() {
       String(w.nextBulletId)
     );
     console.log(`     (settled in ${ticks} ticks · ${(ticks / 60).toFixed(1)}s)`);
+  }
+
+  console.log("\n[1mTanks[0m");
+  checkDeterminism("tanks", tanks, tanksDuel, 900);
+  checkPurity("tanks", tanks, tanksDuel);
+  {
+    const { world, ticks } = run(tanks, 11, 60 * 60 * 4, tanksDuel);
+    const result = tanks.result(world);
+    const w = world as TanksWorld;
+    check("tanks: a duel reaches a winner", result.over, JSON.stringify(result));
+    check(
+      "tanks: the loser is out of hulls",
+      w.tanks.some((t) => t.lives <= 0),
+      JSON.stringify(w.tanks.map((t) => t.lives))
+    );
+    check("tanks: shell ids came from the world counter", w.nextShellId > 1, String(w.nextShellId));
+    check(
+      "tanks: no hull escaped the arena",
+      w.tanks.every((t) => t.x > 0 && t.x < tanks.width && t.y > 0 && t.y < tanks.height),
+      JSON.stringify(w.tanks.map((t) => [Math.round(t.x), Math.round(t.y)]))
+    );
+    console.log(`     (settled in ${ticks} ticks · ${(ticks / 60).toFixed(1)}s)`);
+  }
+
+  console.log("\n[1mOrbit[0m");
+  checkDeterminism("spacewar", spacewar, spacewarDuel, 900);
+  checkPurity("spacewar", spacewar, spacewarDuel);
+  {
+    const { world, ticks } = run(spacewar, 5, 60 * 60 * 4, spacewarDuel);
+    const result = spacewar.result(world);
+    const w = world as SpacewarWorld;
+    check("spacewar: a duel reaches a winner", result.over, JSON.stringify(result));
+    check(
+      "spacewar: the loser is out of hulls",
+      w.ships.some((s) => s.lives <= 0),
+      JSON.stringify(w.ships.map((s) => ({ lives: s.lives, deaths: s.deaths })))
+    );
+    check(
+      "spacewar: torpedo ids came from the world counter",
+      w.nextTorpedoId > 1,
+      String(w.nextTorpedoId)
+    );
+    console.log(`     (settled in ${ticks} ticks · ${(ticks / 60).toFixed(1)}s)`);
+  }
+
+  console.log("\n[1mSalvo[0m");
+  checkDeterminism("missiles", missiles, missilesDuel, 900);
+  checkPurity("missiles", missiles, missilesDuel);
+  {
+    const { world, ticks } = run(missiles, 5, 60 * 60 * 4, missilesDuel);
+    const result = missiles.result(world);
+    const w = world as MissilesWorld;
+    check("missiles: a barrage reaches a winner", result.over, JSON.stringify(result));
+    check(
+      "missiles: the attacker took the match",
+      result.over && result.winner === 0,
+      JSON.stringify(result)
+    );
+    check(
+      "missiles: the loser's row is gone",
+      standing(w.cities[1]) === 0,
+      JSON.stringify(w.cities.map((row) => standing(row)))
+    );
+    check(
+      "missiles: missile and blast ids came from the world counter",
+      w.nextId > 1,
+      String(w.nextId)
+    );
+    console.log(`     (settled in ${ticks} ticks · ${(ticks / 60).toFixed(1)}s)`);
+  }
+
+  console.log("\n[1mSnake Duel[0m");
+  checkDeterminism("snake", snake, snakeSeeker, 900);
+  checkPurity("snake", snake, snakeSeeker);
+  {
+    const { world, ticks } = run(snake, 5, 60 * 60 * 10, snakeSeeker);
+    const result = snake.result(world);
+    const w = world as SnakeWorld;
+    check("snake: a match reaches a winner", result.over, JSON.stringify(result));
+    check(
+      "snake: the winner took the round target",
+      Math.max(w.scores[0], w.scores[1]) >= WIN_ROUNDS,
+      JSON.stringify(w.scores)
+    );
+    check(
+      "snake: a pellet never sat on a snake",
+      w.pellets.every((p) => w.snakes.every((s) => s.body.every((c) => c.x !== p.x || c.y !== p.y))),
+      JSON.stringify(w.pellets)
+    );
+    check(
+      "snake: bodies stayed contiguous",
+      w.snakes.every((s) =>
+        s.body.every(
+          (c, i) =>
+            i === 0 || Math.abs(c.x - s.body[i - 1].x) + Math.abs(c.y - s.body[i - 1].y) === 1
+        )
+      ),
+      JSON.stringify(w.snakes.map((s) => s.body.length))
+    );
+    console.log(
+      `     (settled in ${ticks} ticks · ${(ticks / 60).toFixed(1)}s · ${w.round} rounds · ${w.scores.join("–")})`
+    );
+  }
+
+  console.log("\n[1mVolley[0m");
+  checkDeterminism("volley", volley, volleyRally, 900);
+  checkPurity("volley", volley, volleyRally);
+  {
+    const { world, ticks } = run(volley, 5, 60 * 60 * 6, volleyRally);
+    const result = volley.result(world);
+    const w = world as VolleyWorld;
+    check("volley: a match reaches a winner", result.over, JSON.stringify(result));
+    check(
+      "volley: the winner reached the target score",
+      Math.max(w.scores[0], w.scores[1]) === VOLLEY_WIN,
+      JSON.stringify(w.scores)
+    );
+    check(
+      "volley: the last point reset the rally clock",
+      w.rallyTicks === 0 && w.rally === 0,
+      JSON.stringify({ rallyTicks: w.rallyTicks, rally: w.rally })
+    );
+    console.log(
+      `     (settled in ${ticks} ticks · ${(ticks / 60).toFixed(1)}s · ${w.scores.join("–")})`
+    );
+  }
+
+  console.log("\n[1mFuse[0m");
+  checkDeterminism("bomber", bomber, bomberRaider, 900);
+  checkPurity("bomber", bomber, bomberRaider);
+  {
+    const { world, ticks } = run(bomber, 5, 60 * 60 * 8, bomberRaider);
+    const result = bomber.result(world);
+    const w = world as BomberWorld;
+    check(
+      "bomber: a match reaches a winner",
+      result.over && result.winner !== null,
+      JSON.stringify(result)
+    );
+    check(
+      "bomber: the loser is out of lives",
+      w.bombers.some((b) => b.lives <= 0),
+      JSON.stringify(w.bombers.map((b) => ({ lives: b.lives, deaths: b.deaths })))
+    );
+    const softLeft = w.tiles.filter((t) => t === 1).length;
+    const softStart = bomber.createWorld(5).tiles.filter((t) => t === 1).length;
+    check(
+      "bomber: soft blocks were blown open",
+      softLeft < softStart,
+      `${softLeft} of ${softStart} left`
+    );
+    check("bomber: bomb ids came from the world counter", w.nextBombId > 1, String(w.nextBombId));
+    console.log(`     (settled in ${ticks} ticks · ${(ticks / 60).toFixed(1)}s)`);
+  }
+  {
+    // Sudden death is the anti-stalemate guarantee: two players who never move
+    // and never drop must still be walled in and finished off.
+    const idle = (): BomberInput => bomber.emptyInput();
+    const { world, ticks } = run(bomber, 17, 60 * 60 * 12, idle);
+    const w = world as BomberWorld;
+    check("bomber: sudden death ends a stalemate", bomber.result(world).over);
+    check("bomber: the walls actually closed", w.closing > 0, String(w.closing));
+    console.log(`     (crushed in ${ticks} ticks · ${(ticks / 60).toFixed(1)}s)`);
   }
 
   console.log(

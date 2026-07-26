@@ -1,6 +1,12 @@
+import { bomber } from "./bomber/engine";
+import { missiles } from "./missiles/engine";
 import { platformer } from "./platformer/engine";
 import { pong } from "./pong/engine";
 import { racing } from "./racing/engine";
+import { snake } from "./snake/engine";
+import { spacewar } from "./spacewar/engine";
+import { tanks } from "./tanks/engine";
+import { volley } from "./volley/engine";
 import type { RealtimeGameDef } from "./types";
 
 /**
@@ -14,6 +20,12 @@ export const REALTIME_LIST: RealtimeGameDef[] = [
   pong as RealtimeGameDef,
   racing as RealtimeGameDef,
   platformer as RealtimeGameDef,
+  tanks as RealtimeGameDef,
+  spacewar as RealtimeGameDef,
+  missiles as RealtimeGameDef,
+  snake as RealtimeGameDef,
+  volley as RealtimeGameDef,
+  bomber as RealtimeGameDef,
 ];
 
 export const REALTIME_GAMES: Record<string, RealtimeGameDef> = Object.fromEntries(

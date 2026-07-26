@@ -3,6 +3,7 @@
 import { useRouter } from "next/navigation";
 import { useState, useSyncExternalStore } from "react";
 import { Account } from "@/components/Account";
+import { AuthButton } from "@/components/AuthButton";
 import { GamePlate, HeroPlate } from "@/components/plates";
 import { Button, buttonClass, Eyebrow, SectionRule } from "@/components/ui";
 import { normalizeCode } from "@/lib/room";
@@ -98,9 +99,12 @@ export function Lobby({ games }: { games: GameCard[] }) {
   return (
     <main className="mx-auto w-full max-w-[70rem] px-6 pb-24">
       {/* ---- masthead ----------------------------------------------------- */}
-      <div className="flex items-center justify-between gap-4 border-b-2 border-[var(--ink)] py-4">
+      <div className="flex items-center justify-between gap-4 border-b-2 border-[var(--ink)] py-3.5">
         <Eyebrow className="text-[var(--ink)]">Distance Games</Eyebrow>
-        <Eyebrow className="hidden sm:block">Real time · two players · no account</Eyebrow>
+        <div className="flex items-center gap-5">
+          <Eyebrow className="hidden lg:block">Real time · two players · no account</Eyebrow>
+          <AuthButton defaultName={name} />
+        </div>
       </div>
 
       {/* ---- hero --------------------------------------------------------- */}

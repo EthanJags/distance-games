@@ -1,7 +1,7 @@
 import type { GameResult, RealtimeGameDef, Seat } from "@/games/types";
 
 /**
- * Ping Pong — the reference realtime game.
+ * Pong — the reference realtime game.
  *
  * Everything here is pure: no `Math.random`, no clock, no mutation of the world
  * it was handed. Both peers run this same `step` sixty times a second on their
@@ -173,7 +173,7 @@ function winnerOf(world: PongWorld): Seat | null {
 export const pong: RealtimeGameDef<PongWorld, PongInput> = {
   kind: "realtime",
   id: "pong",
-  name: "Ping Pong",
+  name: "Pong",
   tagline: "Two paddles, one ball",
   blurb:
     "Steer your paddle with the mouse and keep the ball alive. Hit it off the tip to send it back at an angle — first to seven points takes the table.",

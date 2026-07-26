@@ -10,14 +10,16 @@ import type { PlayerIndex, RealtimeGameDef } from "@/games/types";
  * the world; anything stochastic pulls from the world's xorshift seed.
  * ------------------------------------------------------------------ */
 
+/**
+ * Keyboard only. There is no aim vector: you shoot where you face, and you face
+ * where you last moved. That makes the duel about position and timing rather
+ * than cursor speed, and it means the whole game is playable from one hand.
+ */
 export type PlatformerInput = {
   left: boolean;
   right: boolean;
   jump: boolean;
   shoot: boolean;
-  /** Crosshair position, already converted to logical field coordinates. */
-  aimX: number;
-  aimY: number;
 };
 
 export type Solid = { x: number; y: number; w: number; h: number };
@@ -28,10 +30,8 @@ export type Fighter = {
   y: number;
   vx: number;
   vy: number;
+  /** Where the barrel points, and the only direction this fighter can shoot. */
   facing: 1 | -1;
-  /** Last aim published by this seat — kept in the world so both peers can draw both barrels. */
-  aimX: number;
-  aimY: number;
   health: number;
   lives: number;
   deaths: number;
@@ -175,9 +175,8 @@ function makeFighter(seat: PlayerIndex): Fighter {
     y: spawn.y,
     vx: 0,
     vy: 0,
+    // Both fighters start looking across the arena at each other.
     facing: seat === 0 ? 1 : -1,
-    aimX: seat === 0 ? FIELD_W - 200 : 200,
-    aimY: 480,
     health: MAX_HEALTH,
     lives: MAX_LIVES,
     deaths: 0,
@@ -197,8 +196,6 @@ function makeFighter(seat: PlayerIndex): Fighter {
 function stepFighter(f0: Fighter, seat: PlayerIndex, input: PlatformerInput, dt: number): Fighter {
   const f: Fighter = { ...f0 };
 
-  f.aimX = input.aimX;
-  f.aimY = input.aimY;
   if (f.flash > 0) f.flash -= 1;
   if (f.cooldown > 0) f.cooldown -= 1;
   if (f.invuln > 0) f.invuln -= 1;
@@ -220,6 +217,8 @@ function stepFighter(f0: Fighter, seat: PlayerIndex, input: PlatformerInput, dt:
         f.coyote = 0;
         f.buffer = 0;
         f.cooldown = 0;
+        // Come back looking across the arena, not wherever you died looking.
+        f.facing = seat === 0 ? 1 : -1;
       } else {
         // Out of lives: stay down. The match is over, so this never ticks again.
         f.respawn = 1;
@@ -229,6 +228,9 @@ function stepFighter(f0: Fighter, seat: PlayerIndex, input: PlatformerInput, dt:
   }
 
   const dir = (input.right ? 1 : 0) - (input.left ? 1 : 0);
+  // Facing follows the last direction you pressed and holds when you let go —
+  // so you can stand still and keep covering the way you were headed.
+  if (dir !== 0) f.facing = dir === 1 ? 1 : -1;
   if (dir !== 0) {
     f.vx += dir * RUN_ACCEL * dt;
     if (f.vx > RUN_MAX) f.vx = RUN_MAX;
@@ -300,7 +302,6 @@ function stepFighter(f0: Fighter, seat: PlayerIndex, input: PlatformerInput, dt:
     f.onGround = true;
   }
 
-  f.facing = input.aimX >= f.x + PLAYER_W / 2 ? 1 : -1;
   return f;
 }
 
@@ -333,7 +334,7 @@ export const platformer: RealtimeGameDef<PlatformerWorld, PlatformerInput> = {
   },
 
   emptyInput() {
-    return { left: false, right: false, jump: false, shoot: false, aimX: FIELD_W / 2, aimY: FIELD_H / 2 };
+    return { left: false, right: false, jump: false, shoot: false };
   },
 
   step(world, inputs, dt) {
@@ -387,23 +388,16 @@ export const platformer: RealtimeGameDef<PlatformerWorld, PlatformerInput> = {
       if (!input.shoot || f.respawn > 0 || f.cooldown > 0) continue;
       const cx = f.x + PLAYER_W / 2;
       const cy = f.y + PLAYER_H / 2 - 2;
-      let dx = input.aimX - cx;
-      let dy = input.aimY - cy;
-      const len = Math.sqrt(dx * dx + dy * dy);
-      if (len < 0.0001) {
-        dx = f.facing;
-        dy = 0;
-      } else {
-        dx /= len;
-        dy /= len;
-      }
+      // Dead flat, along the barrel. No aim vector to normalise and no way to
+      // shoot at an angle — height is something you solve by jumping.
+      const dx = f.facing;
       f.cooldown = FIRE_COOLDOWN;
       spawned.push({
         id: nextBulletId++,
         x: cx + dx * MUZZLE,
-        y: cy + dy * MUZZLE,
+        y: cy,
         vx: dx * BULLET_SPEED,
-        vy: dy * BULLET_SPEED,
+        vy: 0,
         owner: seat,
         life: BULLET_LIFE,
       });
