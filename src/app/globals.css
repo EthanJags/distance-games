@@ -1,26 +1,149 @@
 @import "tailwindcss";
 
+/*
+  "Longwave" — the visual system for Distance Games.
+  Two people, one board, a wire between them. Deep signal-chart navy, hairline
+  grids, and exactly two saturated colours: the two stations.
+
+  Seat 0 is ALWAYS amber. Seat 1 is ALWAYS cyan. In every game, on every screen.
+  Players learn their colour once and it never moves.
+*/
 :root {
-  --background: #ffffff;
-  --foreground: #171717;
+  --ink: #0b1220;
+  --ink-raised: #121c30;
+  --ink-sunken: #080d18;
+  --line: #22314c;
+  --line-bright: #35496d;
+  --haze: #8ca0c0;
+  --paper: #e6edf8;
+
+  --p0: #ffb23f;
+  --p0-soft: rgba(255, 178, 63, 0.14);
+  --p1: #4ed4e6;
+  --p1-soft: rgba(78, 212, 230, 0.14);
+
+  --good: #6ee7a8;
+  --bad: #ff6b6b;
+
+  --radius: 4px;
 }
 
 @theme inline {
-  --color-background: var(--background);
-  --color-foreground: var(--foreground);
+  --color-ink: var(--ink);
+  --color-ink-raised: var(--ink-raised);
+  --color-ink-sunken: var(--ink-sunken);
+  --color-line: var(--line);
+  --color-line-bright: var(--line-bright);
+  --color-haze: var(--haze);
+  --color-paper: var(--paper);
+  --color-p0: var(--p0);
+  --color-p1: var(--p1);
+  --color-good: var(--good);
+  --color-bad: var(--bad);
+
   --font-sans: var(--font-geist-sans);
   --font-mono: var(--font-geist-mono);
+  --font-display: var(--font-bricolage);
 }
 
-@media (prefers-color-scheme: dark) {
-  :root {
-    --background: #0a0a0a;
-    --foreground: #ededed;
-  }
+html {
+  color-scheme: dark;
 }
 
 body {
-  background: var(--background);
-  color: var(--foreground);
-  font-family: Arial, Helvetica, sans-serif;
+  background-color: var(--ink);
+  /* Faint chart grid — the boards sit on graph paper, not a void. */
+  background-image:
+    linear-gradient(rgba(53, 73, 109, 0.16) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(53, 73, 109, 0.16) 1px, transparent 1px);
+  background-size: 32px 32px;
+  background-position: center top;
+  color: var(--paper);
+  font-family: var(--font-sans), system-ui, sans-serif;
+}
+
+/* Utility type: room codes, coordinates, scores. Always mono, always tracked out. */
+.tabular {
+  font-family: var(--font-mono), ui-monospace, monospace;
+  font-variant-numeric: tabular-nums;
+}
+
+.eyebrow {
+  font-family: var(--font-mono), ui-monospace, monospace;
+  font-size: 0.6875rem;
+  letter-spacing: 0.18em;
+  text-transform: uppercase;
+  color: var(--haze);
+}
+
+/* The signature element: the wire between two stations. */
+@keyframes wire-pulse {
+  0%,
+  100% {
+    opacity: 0.35;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+
+.wire-live {
+  animation: wire-pulse 2.4s ease-in-out infinite;
+}
+
+@keyframes drop-in {
+  from {
+    transform: translateY(-140%);
+  }
+  to {
+    transform: translateY(0);
+  }
+}
+
+@keyframes pop-in {
+  from {
+    transform: scale(0.4);
+    opacity: 0;
+  }
+  to {
+    transform: scale(1);
+    opacity: 1;
+  }
+}
+
+@keyframes flash {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.25;
+  }
+}
+
+.animate-drop {
+  animation: drop-in 260ms cubic-bezier(0.4, 1.4, 0.6, 1) both;
+}
+
+.animate-pop {
+  animation: pop-in 200ms cubic-bezier(0.3, 1.5, 0.6, 1) both;
+}
+
+.animate-flash {
+  animation: flash 900ms ease-in-out 3;
+}
+
+*:focus-visible {
+  outline: 2px solid var(--p1);
+  outline-offset: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
 }

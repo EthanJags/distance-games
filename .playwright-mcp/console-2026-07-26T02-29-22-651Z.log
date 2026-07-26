@@ -1,0 +1,9 @@
+[     211ms] [INFO] %cDownload the React DevTools for a better development experience: https://react.dev/link/react-devtools font-weight:bold @ http://localhost:3000/_next/static/chunks/13-7_next_dist_1lflez5._.js:2489
+[     283ms] [LOG] [HMR] connected @ http://localhost:3000/_next/static/chunks/13-7_next_dist_1lflez5._.js:2489
+[    6374ms] [LOG] [Fast Refresh] rebuilding @ http://localhost:3000/_next/static/chunks/13-7_next_dist_1lflez5._.js:2489
+[    6583ms] [LOG] [Fast Refresh] done in 310ms @ http://localhost:3000/_next/static/chunks/13-7_next_dist_1lflez5._.js:2489
+[   13681ms] [LOG] [Fast Refresh] rebuilding @ http://localhost:3000/_next/static/chunks/13-7_next_dist_1lflez5._.js:2489
+[   13832ms] [LOG] [Fast Refresh] done in 252ms @ http://localhost:3000/_next/static/chunks/13-7_next_dist_1lflez5._.js:2489
+[   43364ms] [LOG] [Fast Refresh] rebuilding @ http://localhost:3000/_next/static/chunks/13-7_next_dist_1lflez5._.js:2489
+[   43387ms] [LOG] [Fast Refresh] done in 39ms @ http://localhost:3000/_next/static/chunks/13-7_next_dist_1lflez5._.js:2489
+[   53855ms] [WARNING] WebSocket connection to 'ws://localhost:3001/api/ws' failed: WebSocket is closed before the connection is established. @ http://localhost:3000/_next/static/chunks/_1buimk0._.js:1282

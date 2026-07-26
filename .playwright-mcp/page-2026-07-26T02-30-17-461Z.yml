@@ -1,0 +1,47 @@
+- generic [active] [ref=e1]:
+  - button "Open Next.js Dev Tools" [ref=e53] [cursor=pointer]
+  - alert [ref=e57]
+  - main [ref=e59]:
+    - generic [ref=e60]:
+      - link "← Distance Games" [ref=e61] [cursor=pointer]:
+        - /url: /
+      - generic [ref=e62]: VQUFW6
+    - generic [ref=e63]:
+      - heading "Connect Four" [level=1] [ref=e65]
+      - generic [ref=e66]:
+        - generic [ref=e70]:
+          - generic [ref=e71]: Ethan (you)
+          - generic [ref=e72]: connected
+        - generic [ref=e78]:
+          - generic [ref=e79]: Open seat
+          - generic [ref=e80]: waiting
+    - generic [ref=e81]:
+      - generic [ref=e82]: Send this to your opponent
+      - generic [ref=e83]:
+        - generic [ref=e84]: VQUFW6
+        - generic [ref=e85]:
+          - button "Copy code" [ref=e86]
+          - button "Copy link" [ref=e87]
+      - paragraph [ref=e88]: They can open the link anywhere in the world, or type the code on the home page. You'll both start as soon as they arrive.
+    - status [ref=e90]: Waiting for someone to join.
+    - generic [ref=e92]:
+      - generic [ref=e94]:
+        - generic [ref=e95]:
+          - button "Drop in column 1" [disabled] [ref=e96]
+          - button "Drop in column 2" [disabled] [ref=e103]
+          - button "Drop in column 3" [disabled] [ref=e110]
+          - button "Drop in column 4" [disabled] [ref=e117]
+          - button "Drop in column 5" [disabled] [ref=e124]
+          - button "Drop in column 6" [disabled] [ref=e131]
+          - button "Drop in column 7" [disabled] [ref=e138]
+        - generic [ref=e145]:
+          - generic [ref=e146]: "1"
+          - generic [ref=e147]: "2"
+          - generic [ref=e148]: "3"
+          - generic [ref=e149]: "4"
+          - generic [ref=e150]: "5"
+          - generic [ref=e151]: "6"
+          - generic [ref=e152]: "7"
+      - generic [ref=e153]:
+        - generic [ref=e154]: Move 0
+        - generic [ref=e155]: Opponent to drop

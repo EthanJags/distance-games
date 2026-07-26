@@ -1,0 +1,466 @@
+/**
+ * End-to-end multiplayer test.
+ *
+ * Drives two independent WebSocket clients through complete games of all three
+ * titles against the real server and real Redis — the same path two people in
+ * different countries take. Covers turn enforcement, hidden information,
+ * illegal-move rejection, disconnect/reconnect, room capacity, and rematch.
+ *
+ *   pnpm ws & pnpm dev      # then:
+ *   pnpm e2e
+ */
+import WebSocket from "ws";
+import type { RoomSnapshot, ServerMessage } from "../src/server/protocol";
+
+const HTTP = process.env.E2E_HTTP ?? "http://localhost:3000";
+const WS = process.env.E2E_WS ?? "ws://localhost:3001/api/ws";
+const TIMEOUT = 10000;
+
+let passed = 0;
+let failed = 0;
+const failures: string[] = [];
+
+function check(label: string, condition: boolean, detail?: string) {
+  if (condition) {
+    passed++;
+    console.log(`  [32m✓[0m ${label}`);
+  } else {
+    failed++;
+    failures.push(label);
+    console.log(`  [31m✗[0m ${label}${detail ? ` — ${detail}` : ""}`);
+  }
+}
+
+function sleep(ms: number) {
+  return new Promise((r) => setTimeout(r, ms));
+}
+
+class Player {
+  readonly id: string;
+  private ws: WebSocket | null = null;
+  snapshot: RoomSnapshot | null = null;
+  errors: string[] = [];
+  fatal: string | null = null;
+  private waiters: { predicate: () => boolean; resolve: () => void }[] = [];
+
+  constructor(
+    readonly label: string,
+    id?: string
+  ) {
+    this.id = id ?? `e2e-${label}-${Math.random().toString(36).slice(2)}`;
+  }
+
+  async connect(): Promise<void> {
+    await new Promise<void>((resolve, reject) => {
+      const ws = new WebSocket(WS);
+      this.ws = ws;
+      const timer = setTimeout(() => reject(new Error(`${this.label}: connect timed out`)), TIMEOUT);
+      ws.on("open", () => {
+        clearTimeout(timer);
+        resolve();
+      });
+      ws.on("error", (err) => {
+        clearTimeout(timer);
+        reject(err);
+      });
+      ws.on("message", (raw) => {
+        const msg = JSON.parse(String(raw)) as ServerMessage;
+        if (msg.t === "snapshot") this.snapshot = msg.room;
+        else if (msg.t === "error") {
+          if (msg.fatal) this.fatal = msg.message;
+          else this.errors.push(msg.message);
+        }
+        this.settle();
+      });
+    });
+  }
+
+  private settle() {
+    this.waiters = this.waiters.filter((w) => {
+      if (w.predicate()) {
+        w.resolve();
+        return false;
+      }
+      return true;
+    });
+  }
+
+  /** Resolves once the client's own state satisfies `predicate`. */
+  async until(what: string, predicate: () => boolean): Promise<void> {
+    if (predicate()) return;
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(
+        () => reject(new Error(`${this.label}: timed out waiting for ${what}`)),
+        TIMEOUT
+      );
+      this.waiters.push({
+        predicate,
+        resolve: () => {
+          clearTimeout(timer);
+          resolve();
+        },
+      });
+    });
+  }
+
+  send(payload: unknown) {
+    this.ws?.send(JSON.stringify(payload));
+  }
+
+  join(code: string, name: string) {
+    this.send({ t: "join", code, playerId: this.id, name });
+  }
+
+  move(move: unknown) {
+    this.send({ t: "move", move });
+  }
+
+  rematch() {
+    this.send({ t: "rematch" });
+  }
+
+  close() {
+    this.ws?.close();
+    this.ws = null;
+  }
+
+  get seat() {
+    return this.snapshot?.seat;
+  }
+
+  view<T = unknown>(): T {
+    return this.snapshot?.view as T;
+  }
+}
+
+async function createRoom(gameId: string): Promise<string> {
+  const res = await fetch(`${HTTP}/api/rooms`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ gameId }),
+  });
+  const data = (await res.json()) as { code?: string; error?: string };
+  if (!data.code) throw new Error(`create room failed: ${data.error}`);
+  return data.code;
+}
+
+/** Seats two fresh players and waits until both see a full room. */
+async function seatTwo(gameId: string, labels: [string, string] = ["A", "B"]) {
+  const code = await createRoom(gameId);
+  const a = new Player(labels[0]);
+  const b = new Player(labels[1]);
+  await a.connect();
+  a.join(code, "Ada");
+  await a.until("seat", () => a.snapshot !== null);
+  await b.connect();
+  b.join(code, "Baz");
+  await b.until("seat", () => b.snapshot !== null);
+  await a.until("opponent seated", () => a.snapshot?.players[1] !== null);
+  await b.until("opponent seated", () => b.snapshot?.players[0] !== null);
+  return { code, a, b };
+}
+
+/**
+ * Plays `move` as `p` and waits for BOTH clients to observe the new version.
+ * Waiting on only the opponent would let assertions read the mover's stale
+ * snapshot, since the two pushes race.
+ */
+async function moveAndSync(p: Player, other: Player, move: unknown) {
+  const beforeOther = other.snapshot?.version ?? -1;
+  const beforeSelf = p.snapshot?.version ?? -1;
+  p.move(move);
+  await Promise.all([
+    other.until("opponent to see the move", () => (other.snapshot?.version ?? -1) > beforeOther),
+    p.until("own move to land", () => (p.snapshot?.version ?? -1) > beforeSelf),
+  ]);
+}
+
+type C4View = { board: (0 | 1 | null)[]; winningLine: number[] | null };
+
+async function testConnect4() {
+  console.log("\n[1mConnect Four[0m");
+  const { a, b } = await seatTwo("connect4");
+
+  check("seats are distinct", a.seat === 0 && b.seat === 1, `${a.seat} / ${b.seat}`);
+  check("seat 0 moves first", a.snapshot?.isMyTurn === true && b.snapshot?.isMyTurn === false);
+
+  // Turn enforcement: B must not be able to move out of turn.
+  b.errors = [];
+  b.move({ col: 5 });
+  await b.until("rejection", () => b.errors.length > 0);
+  check("out-of-turn move is rejected", b.errors[0] === "Not your turn", b.errors[0]);
+
+  // A takes the bottom row 0-3 while B stacks column 6.
+  for (const col of [0, 1, 2]) {
+    await moveAndSync(a, b, { col });
+    await moveAndSync(b, a, { col: 6 });
+  }
+  await moveAndSync(a, b, { col: 3 });
+
+  check("server declares a winner", a.snapshot?.result.over === true);
+  check(
+    "winner is seat 0",
+    a.snapshot?.result.over === true && a.snapshot.result.winner === 0,
+    JSON.stringify(a.snapshot?.result)
+  );
+  check("winning line is reported", (a.view<C4View>()?.winningLine?.length ?? 0) >= 4);
+  check("both players agree on the result", b.snapshot?.result.over === true);
+  check("scoreboard recorded the win", a.snapshot?.wins[0] === 1 && a.snapshot?.wins[1] === 0);
+
+  // Moves after the game is over must be refused.
+  a.errors = [];
+  a.move({ col: 4 });
+  await a.until("post-game rejection", () => a.errors.length > 0);
+  check("moves after game over are rejected", a.errors[0] === "Game is already over", a.errors[0]);
+
+  // Rematch requires both players.
+  a.rematch();
+  await b.until("rematch vote visible", () => (b.snapshot?.rematchVotes.length ?? 0) === 1);
+  check("one vote does not reset the board", b.snapshot?.result.over === true);
+  b.rematch();
+  await Promise.all([
+    a.until("board reset", () => a.snapshot?.result.over === false),
+    b.until("board reset", () => b.snapshot?.result.over === false),
+  ]);
+  check("both votes start a new game", a.snapshot?.result.over === false);
+  check(
+    "new board is empty",
+    a.view<C4View>().board.every((c) => c === null)
+  );
+  check("scoreboard survives the rematch", a.snapshot?.wins[0] === 1);
+  check(
+    "first move alternates to seat 1",
+    b.snapshot?.isMyTurn === true && a.snapshot?.isMyTurn === false
+  );
+
+  a.close();
+  b.close();
+}
+
+type DotsView = {
+  h: (0 | 1 | null)[];
+  v: (0 | 1 | null)[];
+  scores: [number, number];
+  turn: 0 | 1;
+  edgesDrawn: number;
+  lastClaimed: number[];
+};
+
+async function testDots() {
+  console.log("\n[1mDots & Boxes[0m");
+  const { a, b } = await seatTwo("dots");
+
+  const players = [a, b];
+  let sawExtraTurn = false;
+  let guard = 0;
+
+  // Play every edge, always by whoever currently holds the turn.
+  while (!a.snapshot?.result.over && guard++ < 200) {
+    const view = a.view<DotsView>();
+    const mover = players[view.turn];
+    const other = players[view.turn === 0 ? 1 : 0];
+
+    let move: unknown = null;
+    const hIndex = view.h.findIndex((e) => e === null);
+    if (hIndex >= 0) move = { type: "h", r: Math.floor(hIndex / 4), c: hIndex % 4 };
+    else {
+      const vIndex = view.v.findIndex((e) => e === null);
+      if (vIndex >= 0) move = { type: "v", r: Math.floor(vIndex / 5), c: vIndex % 5 };
+    }
+    if (!move) break;
+
+    const turnBefore = view.turn;
+    await moveAndSync(mover, other, move);
+    const after = a.view<DotsView>();
+    if (after.lastClaimed.length > 0 && after.turn === turnBefore) sawExtraTurn = true;
+  }
+
+  const final = a.view<DotsView>();
+  check("all 40 edges were drawn", final.edgesDrawn === 40, String(final.edgesDrawn));
+  check("game is over", a.snapshot?.result.over === true);
+  check(
+    "all 16 boxes are owned",
+    final.scores[0] + final.scores[1] === 16,
+    JSON.stringify(final.scores)
+  );
+  check("closing a box grants another turn", sawExtraTurn);
+  check("edges record who drew them", final.h.every((e) => e === 0 || e === 1));
+
+  // Re-drawing an existing edge must be refused.
+  const c = new Player("C");
+  a.errors = [];
+  a.move({ type: "h", r: 0, c: 0 });
+  await a.until("duplicate rejection", () => a.errors.length > 0);
+  check("already-drawn edge is rejected", a.errors[0].length > 0, a.errors[0]);
+  void c;
+
+  a.close();
+  b.close();
+}
+
+type BsView = {
+  phase: string;
+  myFleet: { name: string; cells: number[] }[] | null;
+  enemySunk: { name: string; cells: number[] }[];
+  outgoing: { idx: number; hit: boolean }[];
+  enemyShipsRemaining: number;
+};
+
+async function testBattleship() {
+  console.log("\n[1mBattleship[0m");
+  const { a, b } = await seatTwo("battleship");
+
+  // Distinct layouts so a leak of one player's fleet into the other's view is unmistakable.
+  const aPlacements = [
+    { r: 0, c: 0, dir: "h" },
+    { r: 1, c: 0, dir: "h" },
+    { r: 2, c: 0, dir: "h" },
+    { r: 3, c: 0, dir: "h" },
+    { r: 4, c: 0, dir: "h" },
+  ];
+  const bPlacements = [
+    { r: 0, c: 9, dir: "v" },
+    { r: 5, c: 9, dir: "v" },
+    { r: 0, c: 8, dir: "v" },
+    { r: 3, c: 8, dir: "v" },
+    { r: 6, c: 8, dir: "v" },
+  ];
+  const bCells = [9, 19, 29, 39, 49, 59, 69, 79, 89, 8, 18, 28, 38, 48, 58, 68, 78];
+
+  check("nobody has the turn during setup", a.snapshot?.isMyTurn === false);
+
+  // Firing before fleets are placed must be refused.
+  a.errors = [];
+  a.move({ type: "fire", idx: 0 });
+  await a.until("early-fire rejection", () => a.errors.length > 0);
+  check("firing before setup is rejected", a.errors[0] === "Waiting for both fleets", a.errors[0]);
+
+  // An overlapping fleet must be refused.
+  a.errors = [];
+  a.move({
+    type: "place",
+    placements: [
+      { r: 0, c: 0, dir: "h" },
+      { r: 0, c: 0, dir: "h" },
+      { r: 2, c: 0, dir: "h" },
+      { r: 3, c: 0, dir: "h" },
+      { r: 4, c: 0, dir: "h" },
+    ],
+  });
+  await a.until("overlap rejection", () => a.errors.length > 0);
+  check("overlapping fleet is rejected", /overlaps/.test(a.errors[0] ?? ""), a.errors[0]);
+
+  await moveAndSync(a, b, { type: "place", placements: aPlacements });
+  check("phase waits for the second fleet", a.view<BsView>().phase === "placing");
+  check("status explains the wait", (a.snapshot?.status ?? "").includes("Waiting"));
+
+  await moveAndSync(b, a, { type: "place", placements: bPlacements });
+  await a.until("firing phase", () => a.view<BsView>().phase === "firing");
+  check("both fleets in starts the firing phase", a.view<BsView>().phase === "firing");
+
+  // The security property: A's view must not contain B's ship positions.
+  const aJson = JSON.stringify(a.view<BsView>());
+  check(
+    "opponent fleet is not leaked to the other player",
+    !aJson.includes("[9,19,29,39,49]"),
+    "A's view contained B's carrier"
+  );
+  check(
+    "own fleet is visible to its owner",
+    JSON.stringify(a.view<BsView>().myFleet).includes("[0,1,2,3,4]")
+  );
+  check("no enemy ships revealed yet", a.view<BsView>().enemySunk.length === 0);
+
+  // A sinks B's fleet; B fires into empty water.
+  const bSafeTargets = Array.from({ length: 16 }, (_, i) => 50 + i);
+  for (let i = 0; i < bCells.length; i++) {
+    await moveAndSync(a, b, { type: "fire", idx: bCells[i] });
+    if (a.snapshot?.result.over) break;
+    await moveAndSync(b, a, { type: "fire", idx: bSafeTargets[i] });
+  }
+
+  check("game ends when a fleet is sunk", a.snapshot?.result.over === true);
+  check(
+    "the firing player wins",
+    a.snapshot?.result.over === true && a.snapshot.result.winner === a.seat
+  );
+  check("every enemy shot registered as a hit", a.view<BsView>().outgoing.every((s) => s.hit));
+  check("no enemy ships remain", a.view<BsView>().enemyShipsRemaining === 0);
+  check(
+    "sunk enemy ships are now revealed",
+    JSON.stringify(a.view<BsView>().enemySunk).includes("[9,19,29,39,49]")
+  );
+
+  a.close();
+  b.close();
+}
+
+async function testReconnectAndCapacity() {
+  console.log("\n[1mConnection handling[0m");
+  const { code, a, b } = await seatTwo("connect4");
+
+  await moveAndSync(a, b, { col: 2 });
+  const versionBeforeDrop = b.snapshot?.version ?? 0;
+
+  // A drops. B should see the seat go dark but stay reserved.
+  a.close();
+  await b.until("presence drop", () => b.snapshot?.presence[0] === false);
+  check("opponent shows as disconnected", b.snapshot?.presence[0] === false);
+  check("the empty seat is still held", b.snapshot?.players[0] !== null);
+
+  // A comes back with the same identity.
+  const aAgain = new Player("A2", a.id);
+  await aAgain.connect();
+  aAgain.join(code, "Ada");
+  await aAgain.until("resume", () => aAgain.snapshot !== null);
+  check("reconnecting reclaims the same seat", aAgain.seat === 0, String(aAgain.seat));
+  check(
+    "game state survived the disconnect",
+    (aAgain.view<C4View>().board.filter((c) => c !== null).length ?? 0) === 1
+  );
+  check("it is still the right player's turn", aAgain.snapshot?.isMyTurn === false);
+  await b.until("presence restored", () => b.snapshot?.presence[0] === true);
+  check("opponent sees the reconnection", b.snapshot?.presence[0] === true);
+  check("version advanced past the drop", (b.snapshot?.version ?? 0) > versionBeforeDrop);
+
+  // A third person cannot squeeze in.
+  const c = new Player("C");
+  await c.connect();
+  c.join(code, "Cid");
+  await c.until("rejection", () => c.fatal !== null);
+  check("a third player is turned away", c.fatal === "This room is full", String(c.fatal));
+
+  // Joining a code that was never issued fails cleanly.
+  const ghost = new Player("D");
+  await ghost.connect();
+  ghost.join("ZZZZZZ", "Ghost");
+  await ghost.until("missing room", () => ghost.fatal !== null);
+  check("unknown room codes are rejected", ghost.fatal === "That room no longer exists", String(ghost.fatal));
+
+  aAgain.close();
+  b.close();
+  c.close();
+  ghost.close();
+}
+
+async function main() {
+  console.log(`[1mDistance Games — two-player end-to-end[0m`);
+  console.log(`http ${HTTP}  ws ${WS}`);
+
+  await testConnect4();
+  await testDots();
+  await testBattleship();
+  await testReconnectAndCapacity();
+
+  await sleep(200);
+  console.log(
+    `\n[1m${passed} passed, ${failed} failed[0m` +
+      (failed ? `\n[31m${failures.join("\n")}[0m` : "")
+  );
+  process.exit(failed ? 1 : 0);
+}
+
+main().catch((err) => {
+  console.error("\n[31mharness crashed[0m", err);
+  process.exit(1);
+});

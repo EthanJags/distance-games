@@ -1,0 +1,46 @@
+- generic [active] [ref=f1e1]:
+  - main [ref=f1e2]:
+    - generic [ref=f1e3]:
+      - generic [ref=f1e4]: Real-time · two players
+      - heading "Two players. One board. Any distance." [level=1] [ref=f1e5]: Two players.One board.Any distance.
+      - generic [ref=f1e10]:
+        - generic [ref=f1e11]: You
+        - generic [ref=f1e12]: Whoever you send the link to
+      - paragraph [ref=f1e13]: Pick a game, send the link, and play together in real time. No account, no install. Refresh or lose signal and you drop straight back into your seat.
+    - region [ref=f1e14]:
+      - textbox "Your name" [ref=f1e16]:
+        - /placeholder: What should your opponent see?
+        - text: Ethan
+    - region "Start a game" [ref=f1e17]:
+      - list [ref=f1e19]:
+        - listitem [ref=f1e20]:
+          - button "Connect Four Four in a row wins Drop discs down the columns. First to line up four — across, down, or diagonally — takes it. ~4 min Start →" [ref=f1e21]:
+            - generic [ref=f1e22]: Connect Four
+            - generic [ref=f1e23]: Four in a row wins
+            - generic [ref=f1e24]: Drop discs down the columns. First to line up four — across, down, or diagonally — takes it.
+            - generic [ref=f1e25]:
+              - generic [ref=f1e26]: ~4 min
+              - generic [ref=f1e27]: Start →
+        - listitem [ref=f1e28]:
+          - button "Dots & Boxes Close a box, go again Draw one line per turn. Complete the fourth side of a box and you claim it — and get another turn. ~8 min Start →" [ref=f1e29]:
+            - generic [ref=f1e30]: Dots & Boxes
+            - generic [ref=f1e31]: Close a box, go again
+            - generic [ref=f1e32]: Draw one line per turn. Complete the fourth side of a box and you claim it — and get another turn.
+            - generic [ref=f1e33]:
+              - generic [ref=f1e34]: ~8 min
+              - generic [ref=f1e35]: Start →
+        - listitem [ref=f1e36]:
+          - button "Battleship Hidden fleets, blind fire Place five ships in secret, then take turns firing. The server keeps each fleet hidden — you only see a ship when you sink it. ~12 min Start →" [ref=f1e37]:
+            - generic [ref=f1e38]: Battleship
+            - generic [ref=f1e39]: Hidden fleets, blind fire
+            - generic [ref=f1e40]: Place five ships in secret, then take turns firing. The server keeps each fleet hidden — you only see a ship when you sink it.
+            - generic [ref=f1e41]:
+              - generic [ref=f1e42]: ~12 min
+              - generic [ref=f1e43]: Start →
+    - region "Or join with a code" [ref=f1e44]:
+      - generic [ref=f1e46]:
+        - textbox "Room code" [ref=f1e47]:
+          - /placeholder: ABC123
+        - button "Join" [ref=f1e48]
+  - button "Open Next.js Dev Tools" [ref=f1e54] [cursor=pointer]
+  - alert [ref=f1e58]
