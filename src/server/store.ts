@@ -28,11 +28,19 @@ export interface RoomStore {
   presence(code: string, playerIds: string[]): Promise<boolean[]>;
   publish(code: string): Promise<void>;
   subscribe(code: string, onChange: () => void): Promise<() => void>;
+  /**
+   * Relays an opaque payload to the room's other sockets, wherever they are.
+   * Used to carry WebRTC signalling between two peers that may be attached to
+   * different function instances.
+   */
+  publishSignal(code: string, envelope: unknown): Promise<void>;
+  subscribeSignal(code: string, onSignal: (envelope: unknown) => void): Promise<() => void>;
 }
 
 const roomKey = (code: string) => `dg:room:${code}`;
 const presenceKey = (code: string, playerId: string) => `dg:pres:${code}:${playerId}`;
 const channel = (code: string) => `dg:ch:${code}`;
+const signalChannel = (code: string) => `dg:sig:${code}`;
 
 /**
  * Serializes mutations within a process. Necessary because WATCH is per-connection:
@@ -52,7 +60,7 @@ class RedisStore implements RoomStore {
   readonly kind = "redis" as const;
   private readonly pub: Redis;
   private readonly sub: Redis;
-  private readonly handlers = new Map<string, Set<() => void>>();
+  private readonly handlers = new Map<string, Set<(payload: string) => void>>();
   private readonly gate = createGate();
 
   constructor(url: string) {
@@ -68,12 +76,12 @@ class RedisStore implements RoomStore {
     this.pub.on("error", (err) => console.error("[store] redis pub error", err.message));
     this.sub.on("error", (err) => console.error("[store] redis sub error", err.message));
 
-    this.sub.on("message", (ch) => {
+    this.sub.on("message", (ch, payload) => {
       const set = this.handlers.get(ch);
       if (!set) return;
       for (const fn of set) {
         try {
-          fn();
+          fn(payload);
         } catch (err) {
           console.error("[store] subscriber handler threw", err);
         }
@@ -158,6 +166,42 @@ class RedisStore implements RoomStore {
       }
     };
   }
+
+  async publishSignal(code: string, envelope: unknown): Promise<void> {
+    await this.pub.publish(signalChannel(code), JSON.stringify(envelope));
+  }
+
+  async subscribeSignal(
+    code: string,
+    onSignal: (envelope: unknown) => void
+  ): Promise<() => void> {
+    const ch = signalChannel(code);
+    const handler = (payload: string) => {
+      try {
+        onSignal(JSON.parse(payload));
+      } catch {
+        // A malformed payload can't be anything we'd want to relay.
+      }
+    };
+
+    let set = this.handlers.get(ch);
+    if (!set) {
+      set = new Set();
+      this.handlers.set(ch, set);
+      await this.sub.subscribe(ch);
+    }
+    set.add(handler);
+
+    return () => {
+      const current = this.handlers.get(ch);
+      if (!current) return;
+      current.delete(handler);
+      if (current.size === 0) {
+        this.handlers.delete(ch);
+        void this.sub.unsubscribe(ch).catch(() => undefined);
+      }
+    };
+  }
 }
 
 /**
@@ -168,7 +212,7 @@ class MemoryStore implements RoomStore {
   readonly kind = "memory" as const;
   private readonly rooms = new Map<string, Room>();
   private readonly presenceAt = new Map<string, number>();
-  private readonly handlers = new Map<string, Set<() => void>>();
+  private readonly handlers = new Map<string, Set<(payload: string) => void>>();
   private readonly gate = createGate();
 
   async create(room: Room): Promise<void> {
@@ -205,29 +249,53 @@ class MemoryStore implements RoomStore {
     return playerIds.map((id) => (this.presenceAt.get(presenceKey(code, id)) ?? 0) > cutoff);
   }
 
-  async publish(code: string): Promise<void> {
-    const set = this.handlers.get(channel(code));
+  private fanOut(ch: string, payload: string) {
+    const set = this.handlers.get(ch);
     if (!set) return;
     for (const fn of set) {
       try {
-        fn();
+        fn(payload);
       } catch (err) {
         console.error("[store] handler threw", err);
       }
     }
   }
 
-  async subscribe(code: string, onChange: () => void): Promise<() => void> {
-    const ch = channel(code);
+  private listen(ch: string, handler: (payload: string) => void): () => void {
     let set = this.handlers.get(ch);
     if (!set) {
       set = new Set();
       this.handlers.set(ch, set);
     }
-    set.add(onChange);
+    set.add(handler);
     return () => {
-      this.handlers.get(ch)?.delete(onChange);
+      this.handlers.get(ch)?.delete(handler);
     };
+  }
+
+  async publish(code: string): Promise<void> {
+    this.fanOut(channel(code), "1");
+  }
+
+  async subscribe(code: string, onChange: () => void): Promise<() => void> {
+    return this.listen(channel(code), () => onChange());
+  }
+
+  async publishSignal(code: string, envelope: unknown): Promise<void> {
+    this.fanOut(signalChannel(code), JSON.stringify(envelope));
+  }
+
+  async subscribeSignal(
+    code: string,
+    onSignal: (envelope: unknown) => void
+  ): Promise<() => void> {
+    return this.listen(signalChannel(code), (payload) => {
+      try {
+        onSignal(JSON.parse(payload));
+      } catch {
+        // A malformed payload can't be anything we'd want to relay.
+      }
+    });
   }
 }
 

@@ -39,3 +39,11 @@ yarn-error.log*
 # typescript
 *.tsbuildinfo
 next-env.d.ts
+
+# local test + tooling artifacts
+/shots
+/.playwright-mcp
+/.agents
+
+# scratch debugging probe (superseded by scripts/auth-check.ts)
+/probe-auth.ts

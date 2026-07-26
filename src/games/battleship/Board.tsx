@@ -2,9 +2,9 @@
 
 import { useMemo, useState } from "react";
 import type { CSSProperties, ReactNode } from "react";
-import { Button, Eyebrow, Panel, StatusLine } from "@/components/ui";
+import { Button, Eyebrow, Panel, SeatMark, SectionRule, StatusLine } from "@/components/ui";
 import type { BoardProps } from "@/games/types";
-import { otherSeat, seatColor } from "@/games/types";
+import { otherSeat, seatColor, seatColorSoft } from "@/games/types";
 import type { BattleshipView, Placement } from "./engine";
 import { BS_FLEET, BS_SIZE, buildFleet, cellsFor, randomFleet } from "./engine";
 
@@ -18,10 +18,17 @@ import { BS_FLEET, BS_SIZE, buildFleet, cellsFor, randomFleet } from "./engine";
   Phase 2 (firing) draws two charts. Everything drawn on the enemy chart comes
   from `view.outgoing` and `view.enemySunk`; the projection deliberately hides
   everything else and this component never tries to infer it.
+
+  Werkbund reading of the game: the charts are black rules on white, your own
+  hulls are drawn in your seat colour, and damage is black — a heavy black cross
+  for a hit, a solid black block for a hull that has gone down. Yellow is never
+  a fleet; it is only ever the interface pointing at something: the cell under
+  the cursor while placing, the hover on a target, the last shot fired.
 */
 
 const LETTERS = "ABCDEFGHIJ";
 const FLEET_COUNT = BS_FLEET.length;
+const AXIS = Array.from({ length: BS_SIZE }, (_, i) => i);
 
 function rowOf(idx: number) {
   return Math.floor(idx / BS_SIZE);
@@ -34,41 +41,52 @@ function coord(idx: number) {
 }
 
 /** Outline only the outer edge of a hull, so a ship reads as one shape. */
-function hullShadow(cells: Set<number>, idx: number, color: string) {
+function hullShadow(cells: Set<number>, idx: number, color: string, w = 2) {
   const r = rowOf(idx);
   const c = colOf(idx);
   const parts: string[] = [];
-  if (r === 0 || !cells.has(idx - BS_SIZE)) parts.push(`inset 0 1px 0 0 ${color}`);
-  if (r === BS_SIZE - 1 || !cells.has(idx + BS_SIZE)) parts.push(`inset 0 -1px 0 0 ${color}`);
-  if (c === 0 || !cells.has(idx - 1)) parts.push(`inset 1px 0 0 0 ${color}`);
-  if (c === BS_SIZE - 1 || !cells.has(idx + 1)) parts.push(`inset -1px 0 0 0 ${color}`);
+  if (r === 0 || !cells.has(idx - BS_SIZE)) parts.push(`inset 0 ${w}px 0 0 ${color}`);
+  if (r === BS_SIZE - 1 || !cells.has(idx + BS_SIZE)) parts.push(`inset 0 -${w}px 0 0 ${color}`);
+  if (c === 0 || !cells.has(idx - 1)) parts.push(`inset ${w}px 0 0 0 ${color}`);
+  if (c === BS_SIZE - 1 || !cells.has(idx + 1)) parts.push(`inset -${w}px 0 0 0 ${color}`);
   return parts.join(", ");
 }
 
-const HULL_ALIVE_TINT = "rgba(230, 237, 248, 0.06)";
-const HULL_SUNK_TINT = "rgba(255, 107, 107, 0.14)";
-const HIT_TINT = "rgba(255, 107, 107, 0.1)";
-
+/** A miss: quiet, recessive, and the one round thing on the chart. */
 function MissMark() {
   return (
     <span
       aria-hidden
-      className="animate-pop block rounded-full border border-[var(--haze)] opacity-60"
-      style={{ width: "22%", height: "22%" }}
+      className="animate-pop block rounded-full border border-[var(--muted)]"
+      style={{ width: "24%", height: "24%" }}
     />
   );
 }
 
+/** A hit: black, heavy, square-capped. Damage has no colour of its own. */
 function HitMark() {
   return (
-    <svg aria-hidden viewBox="0 0 10 10" className="animate-pop" style={{ width: "62%", height: "62%" }}>
-      <line x1="1.8" y1="1.8" x2="8.2" y2="8.2" stroke="var(--bad)" strokeWidth="1.7" strokeLinecap="round" />
-      <line x1="8.2" y1="1.8" x2="1.8" y2="8.2" stroke="var(--bad)" strokeWidth="1.7" strokeLinecap="round" />
+    <svg
+      aria-hidden
+      viewBox="0 0 10 10"
+      className="animate-pop"
+      style={{ width: "64%", height: "64%" }}
+    >
+      <line x1="1.4" y1="1.4" x2="8.6" y2="8.6" stroke="var(--ink)" strokeWidth="2" />
+      <line x1="8.6" y1="1.4" x2="1.4" y2="8.6" stroke="var(--ink)" strokeWidth="2" />
     </svg>
   );
 }
 
-/** The 10x10 chart with A–J / 1–10 gutters. Cell contents are supplied by the caller. */
+/** The blinking yellow keyline on the shot that just landed. */
+function LastShotMark() {
+  return <span aria-hidden className="animate-mark pointer-events-none absolute inset-0" />;
+}
+
+/**
+ * The 10x10 chart: a black-ruled block on white, with A–J / 1–10 gutters set
+ * outside the rule. Cell contents are supplied by the caller.
+ */
 function ChartGrid({
   renderCell,
   onLeave,
@@ -78,45 +96,29 @@ function ChartGrid({
   onLeave?: () => void;
   onRotate?: () => void;
 }) {
-  const nodes: ReactNode[] = [<div key="corner" />];
-  for (let c = 0; c < BS_SIZE; c++) {
-    nodes.push(
+  const cells: ReactNode[] = [];
+  for (let idx = 0; idx < BS_SIZE * BS_SIZE; idx++) {
+    const r = rowOf(idx);
+    const c = colOf(idx);
+    cells.push(
       <div
-        key={`col-${c}`}
-        className="tabular flex items-end justify-center pb-[3px] text-[9px] leading-none text-[var(--haze)] sm:text-[10px]"
+        key={idx}
+        className={`relative aspect-square bg-[var(--card)] ${c > 0 ? "border-l" : ""} ${
+          r > 0 ? "border-t" : ""
+        } border-[var(--faint)]`}
       >
-        {c + 1}
+        {renderCell(idx)}
       </div>,
     );
   }
-  for (let r = 0; r < BS_SIZE; r++) {
-    nodes.push(
-      <div
-        key={`row-${r}`}
-        className="tabular flex items-center justify-center pr-[3px] text-[9px] leading-none text-[var(--haze)] sm:text-[10px]"
-      >
-        {LETTERS[r]}
-      </div>,
-    );
-    for (let c = 0; c < BS_SIZE; c++) {
-      const idx = r * BS_SIZE + c;
-      nodes.push(
-        <div
-          key={idx}
-          className={`relative aspect-square border-t border-l border-[var(--line)] bg-[var(--ink-sunken)] ${
-            c === BS_SIZE - 1 ? "border-r" : ""
-          } ${r === BS_SIZE - 1 ? "border-b" : ""}`}
-        >
-          {renderCell(idx)}
-        </div>,
-      );
-    }
-  }
+
+  const gutter =
+    "tabular text-[9px] leading-none text-[var(--muted)] sm:text-[10px]";
 
   return (
     <div
       className="mx-auto grid w-full max-w-[520px] select-none"
-      style={{ gridTemplateColumns: `minmax(0,0.6fr) repeat(${BS_SIZE}, minmax(0,1fr))` }}
+      style={{ gridTemplateColumns: "minmax(0,0.6fr) minmax(0,10fr)" }}
       onMouseLeave={onLeave}
       onContextMenu={
         onRotate
@@ -127,21 +129,42 @@ function ChartGrid({
           : undefined
       }
     >
-      {nodes}
+      <div />
+      <div className="grid" style={{ gridTemplateColumns: `repeat(${BS_SIZE}, minmax(0,1fr))` }}>
+        {AXIS.map((c) => (
+          <div key={c} className={`${gutter} flex items-end justify-center pb-1`}>
+            {c + 1}
+          </div>
+        ))}
+      </div>
+      <div className="grid" style={{ gridTemplateRows: `repeat(${BS_SIZE}, minmax(0,1fr))` }}>
+        {AXIS.map((r) => (
+          <div key={r} className={`${gutter} flex items-center justify-center pr-1.5`}>
+            {LETTERS[r]}
+          </div>
+        ))}
+      </div>
+      <div
+        className="grid border-2 border-[var(--ink)]"
+        style={{ gridTemplateColumns: `repeat(${BS_SIZE}, minmax(0,1fr))` }}
+      >
+        {cells}
+      </div>
     </div>
   );
 }
 
+/** Ship length as squares: filled means accounted for, hollow means not. */
 function Pips({ size, color, filled }: { size: number; color: string; filled: boolean }) {
   return (
     <span aria-hidden className="flex items-center gap-[2px]">
       {Array.from({ length: size }, (_, i) => (
         <span
           key={i}
-          className="block size-[6px]"
+          className="block size-[7px]"
           style={{
             backgroundColor: filled ? color : "transparent",
-            boxShadow: `inset 0 0 0 1px ${filled ? color : "var(--line-bright)"}`,
+            boxShadow: `inset 0 0 0 1px ${filled ? "var(--ink)" : "var(--faint)"}`,
           }}
         />
       ))}
@@ -159,6 +182,7 @@ export default function BattleshipBoard({
 }: BoardProps<BattleshipView>) {
   const opp = otherSeat(seat);
   const myColor = seatColor(seat);
+  const mySoft = seatColorSoft(seat);
   const oppColor = seatColor(opp);
 
   const [placements, setPlacements] = useState<(Placement | null)[]>(() => BS_FLEET.map(() => null));
@@ -285,9 +309,8 @@ export default function BattleshipBoard({
     view.myFleet ?? BS_FLEET.map((s) => ({ name: s.name, size: s.size }));
 
   const canFire = view.phase === "firing" && isMyTurn && !result.over;
-  const hoverTint = seat === 0 ? "enabled:hover:bg-[var(--p0-soft)]" : "enabled:hover:bg-[var(--p1-soft)]";
-  const turnRing =
-    canFire ? (seat === 0 ? "ring-1 ring-[var(--p0)]" : "ring-1 ring-[var(--p1)]") : "";
+  // Yellow is the affordance, never a fleet: a target lights up under the cursor.
+  const hoverTint = "enabled:hover:bg-[var(--accent)]";
 
   const lastShot = view.lastShot;
   const readout = (() => {
@@ -310,14 +333,15 @@ export default function BattleshipBoard({
   function renderPlacingCell(idx: number) {
     const occupant = myHull.get(idx);
     const ghost = preview?.cells.has(idx) ?? false;
-    const ghostColor = preview?.legal ? "var(--good)" : "var(--bad)";
 
     const style: CSSProperties = {};
     if (ghost) {
-      style.backgroundColor = preview?.legal ? "rgba(110, 231, 168, 0.16)" : HIT_TINT;
-      style.boxShadow = `inset 0 0 0 1px ${ghostColor}`;
+      // The one place red is not "seat 0": it only ever appears under the cursor.
+      const ghostColor = preview?.legal ? "var(--accent)" : "var(--p0)";
+      style.backgroundColor = preview?.legal ? "var(--accent-soft)" : "var(--p0-soft)";
+      style.boxShadow = `inset 0 0 0 2px ${ghostColor}`;
     } else if (occupant) {
-      style.backgroundColor = HULL_ALIVE_TINT;
+      style.backgroundColor = mySoft;
       style.boxShadow = hullShadow(occupant.cells, idx, myColor);
     }
 
@@ -350,12 +374,8 @@ export default function BattleshipBoard({
     const sunkCells = enemyHull.get(idx);
 
     const style: CSSProperties = {};
-    if (sunkCells) {
-      style.backgroundColor = HULL_SUNK_TINT;
-      style.boxShadow = hullShadow(sunkCells, idx, "var(--bad)");
-    } else if (shot) {
-      style.backgroundColor = HIT_TINT;
-    }
+    // A sunk hull is revealed as one solid black shape — heavier than any single hit.
+    if (sunkCells) style.backgroundColor = "var(--ink)";
 
     const state = sunkCells ? "sunk" : shot ? "hit" : fired ? "miss" : null;
     const label = state ? `${coord(idx)}, ${state}` : `Fire at ${coord(idx)}`;
@@ -370,14 +390,8 @@ export default function BattleshipBoard({
         className={`absolute inset-0 flex items-center justify-center transition-colors disabled:cursor-default ${hoverTint}`}
         style={style}
       >
-        {fired ? (shot ? <HitMark /> : <MissMark />) : null}
-        {lastShot && lastShot.by === seat && lastShot.idx === idx ? (
-          <span
-            aria-hidden
-            className="animate-flash pointer-events-none absolute inset-0"
-            style={{ boxShadow: `inset 0 0 0 2px ${myColor}` }}
-          />
-        ) : null}
+        {fired && !sunkCells ? (shot ? <HitMark /> : <MissMark />) : null}
+        {lastShot && lastShot.by === seat && lastShot.idx === idx ? <LastShotMark /> : null}
       </button>
     );
   }
@@ -387,24 +401,18 @@ export default function BattleshipBoard({
     const shot = incoming.get(idx);
     const fired = shot !== undefined;
     const sunk = occupant ? mySunkShips[occupant.ship] === true : false;
-    const hullColor = sunk ? "var(--bad)" : myColor;
 
     const style: CSSProperties = {};
     if (occupant) {
-      style.backgroundColor = sunk ? HULL_SUNK_TINT : HULL_ALIVE_TINT;
-      style.boxShadow = hullShadow(occupant.cells, idx, hullColor);
+      // Yours in your colour while it floats; black once it has gone down.
+      style.backgroundColor = sunk ? "var(--ink)" : mySoft;
+      if (!sunk) style.boxShadow = hullShadow(occupant.cells, idx, myColor);
     }
 
     return (
       <div className="absolute inset-0 flex items-center justify-center" style={style}>
-        {fired ? (shot ? <HitMark /> : <MissMark />) : null}
-        {lastShot && lastShot.by !== seat && lastShot.idx === idx ? (
-          <span
-            aria-hidden
-            className="animate-flash pointer-events-none absolute inset-0"
-            style={{ boxShadow: `inset 0 0 0 2px ${oppColor}` }}
-          />
-        ) : null}
+        {fired && !sunk ? (shot ? <HitMark /> : <MissMark />) : null}
+        {lastShot && lastShot.by !== seat && lastShot.idx === idx ? <LastShotMark /> : null}
       </div>
     );
   }
@@ -430,11 +438,16 @@ export default function BattleshipBoard({
 
         <div className="grid gap-3 md:grid-cols-[minmax(0,1fr)_minmax(200px,240px)]">
           <Panel inset className="p-2 sm:p-3">
-            <div className="mb-2 flex items-baseline justify-between gap-2">
-              <Eyebrow>Your waters</Eyebrow>
-              <span className="tabular text-[11px] text-[var(--haze)]">
-                {placedCount}/{FLEET_COUNT}
-              </span>
+            <div className="mb-3">
+              <SectionRule n="01">
+                <span className="flex w-full items-center gap-2">
+                  <SeatMark seat={seat} size={9} />
+                  <span className="flex-1">Your waters</span>
+                  <span className="tabular normal-case tracking-normal">
+                    {placedCount}/{FLEET_COUNT}
+                  </span>
+                </span>
+              </SectionRule>
             </div>
             <ChartGrid
               renderCell={renderPlacingCell}
@@ -458,11 +471,14 @@ export default function BattleshipBoard({
                         onClick={() => liftShip(i)}
                         aria-label={`${spec.name}, ${spec.size} cells, ${isPlaced ? "placed" : "not placed"}`}
                         aria-pressed={isActive}
-                        className="flex w-full items-center justify-between gap-2 rounded-[var(--radius)] border px-2 py-1.5 text-left text-sm transition-colors disabled:cursor-default"
+                        className={`press flex w-full items-center justify-between gap-2 border-2 px-2 py-1.5 text-left text-sm transition-colors disabled:cursor-default ${
+                          isActive ? "block-shadow-sm" : ""
+                        }`}
                         style={{
-                          borderColor: isActive ? myColor : "var(--line)",
-                          backgroundColor: isActive ? (seat === 0 ? "var(--p0-soft)" : "var(--p1-soft)") : "transparent",
-                          color: isPlaced || isActive ? "var(--paper)" : "var(--haze)",
+                          // The ship being placed is what the interface wants your eye on: yellow.
+                          borderColor: isActive ? "var(--ink)" : "var(--faint)",
+                          backgroundColor: isActive ? "var(--accent)" : "transparent",
+                          color: isPlaced || isActive ? "var(--ink)" : "var(--muted)",
                         }}
                       >
                         <span className="truncate">{spec.name}</span>
@@ -477,14 +493,14 @@ export default function BattleshipBoard({
             {locked ? (
               <Panel className="p-3">
                 <Eyebrow>Standing by</Eyebrow>
-                <p className="mt-1.5 text-sm text-[var(--haze)]">
+                <p className="mt-1.5 text-sm text-[var(--muted)]">
                   Fleet locked. Waiting for your opponent to place theirs.
                 </p>
               </Panel>
             ) : (
               <Panel className="p-3">
                 <Eyebrow>Controls</Eyebrow>
-                <p className="tabular mt-1.5 text-[11px] text-[var(--haze)]">
+                <p className="tabular mt-1.5 text-[11px] text-[var(--muted)]">
                   Orientation: {dir === "h" ? "across" : "down"} · press R or right-click to rotate
                 </p>
                 <div className="mt-2 flex flex-wrap gap-2">
@@ -549,41 +565,38 @@ export default function BattleshipBoard({
       </StatusLine>
 
       <div className="grid gap-3 lg:grid-cols-[minmax(0,1.4fr)_minmax(0,1fr)]">
-        <Panel inset className={`p-2 sm:p-3 ${turnRing}`}>
-          <div className="mb-2 flex items-baseline justify-between gap-2">
-            <span className="eyebrow" style={{ color: oppColor }}>
-              Enemy waters
-            </span>
-            <span className="tabular text-[11px] text-[var(--haze)]">
-              {view.enemyShipsRemaining} afloat
-            </span>
+        {/* The chart you may act on lifts onto its block shadow. */}
+        <Panel inset className={`p-2 sm:p-3 ${canFire ? "block-shadow" : ""}`}>
+          <div className="mb-3">
+            <SectionRule n="01">
+              <span className="flex w-full items-center gap-2">
+                <SeatMark seat={opp} size={9} />
+                <span className="flex-1">Enemy waters</span>
+                <span className="tabular normal-case tracking-normal">
+                  {view.enemyShipsRemaining} afloat
+                </span>
+              </span>
+            </SectionRule>
           </div>
           <ChartGrid renderCell={renderEnemyCell} />
-          <p
-            className="mt-2 text-center text-[11px]"
-            role="status"
-            aria-live="polite"
-            style={{
-              color:
-                readout?.tone === "good"
-                  ? "var(--good)"
-                  : readout?.tone === "error"
-                    ? "var(--bad)"
-                    : "var(--haze)",
-            }}
-          >
-            {readout ? readout.text : "No shots fired yet."}
-          </p>
+          <div className="mt-3">
+            <StatusLine tone={readout ? readout.tone : "idle"}>
+              {readout ? readout.text : "No shots fired yet."}
+            </StatusLine>
+          </div>
         </Panel>
 
         <Panel className="p-2 sm:p-3">
-          <div className="mb-2 flex items-baseline justify-between gap-2">
-            <span className="eyebrow" style={{ color: myColor }}>
-              Your fleet
-            </span>
-            <span className="tabular text-[11px] text-[var(--haze)]">
-              {view.myShipsRemaining} afloat
-            </span>
+          <div className="mb-3">
+            <SectionRule n="02">
+              <span className="flex w-full items-center gap-2">
+                <SeatMark seat={seat} size={9} />
+                <span className="flex-1">Your fleet</span>
+                <span className="tabular normal-case tracking-normal">
+                  {view.myShipsRemaining} afloat
+                </span>
+              </span>
+            </SectionRule>
           </div>
           <ChartGrid renderCell={renderMyCell} />
           <p className="sr-only">
@@ -596,40 +609,42 @@ export default function BattleshipBoard({
       <Panel className="p-3">
         <div className="grid grid-cols-2 gap-4 text-sm">
           <div>
-            <div className="eyebrow" style={{ color: oppColor }}>
+            <div className="eyebrow flex items-center gap-2" style={{ color: oppColor }}>
+              <SeatMark seat={opp} size={9} />
               Enemy · {view.enemyShipsRemaining}/{FLEET_COUNT}
             </div>
-            <ul className="mt-1.5 flex flex-col gap-0.5">
+            <ul className="mt-2 flex flex-col gap-0.5">
               {BS_FLEET.map((spec) => {
                 const down = enemySunkNames.has(spec.name);
                 return (
                   <li
                     key={spec.name}
                     className="flex items-center justify-between gap-2"
-                    style={{ color: down ? "var(--bad)" : "var(--haze)" }}
+                    style={{ color: down ? "var(--ink)" : "var(--muted)" }}
                   >
                     <span className={down ? "truncate line-through" : "truncate"}>{spec.name}</span>
-                    <Pips size={spec.size} color={down ? "var(--bad)" : oppColor} filled={down} />
+                    <Pips size={spec.size} color={down ? "var(--ink)" : oppColor} filled={down} />
                   </li>
                 );
               })}
             </ul>
           </div>
           <div>
-            <div className="eyebrow" style={{ color: myColor }}>
+            <div className="eyebrow flex items-center gap-2" style={{ color: myColor }}>
+              <SeatMark seat={seat} size={9} />
               Yours · {view.myShipsRemaining}/{FLEET_COUNT}
             </div>
-            <ul className="mt-1.5 flex flex-col gap-0.5">
+            <ul className="mt-2 flex flex-col gap-0.5">
               {myRoster.map((ship, i) => {
                 const down = mySunkShips[i] === true;
                 return (
                   <li
                     key={ship.name}
                     className="flex items-center justify-between gap-2"
-                    style={{ color: down ? "var(--bad)" : "var(--paper)" }}
+                    style={{ color: down ? "var(--ink)" : "var(--muted)" }}
                   >
                     <span className={down ? "truncate line-through" : "truncate"}>{ship.name}</span>
-                    <Pips size={ship.size} color={down ? "var(--bad)" : myColor} filled={!down} />
+                    <Pips size={ship.size} color={down ? "var(--ink)" : myColor} filled />
                   </li>
                 );
               })}

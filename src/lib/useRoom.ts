@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
+import type { Seat } from "@/games/types";
 import { HEARTBEAT_MS, type RoomSnapshot, type ServerMessage } from "@/server/protocol";
 
 export type ConnectionState = "connecting" | "open" | "reconnecting" | "closed";
@@ -69,6 +70,10 @@ export type UseRoom = {
   fatal: string | null;
   sendMove: (move: unknown) => void;
   requestRematch: () => void;
+  /** Relay an opaque payload to the other seat. Used for WebRTC signalling. */
+  sendSignal: (data: unknown) => void;
+  /** Subscribe to signals from the other seat. Returns an unsubscribe. */
+  onSignal: (handler: (from: Seat, data: unknown) => void) => () => void;
 };
 
 /**
@@ -84,6 +89,12 @@ export function useRoom(code: string, name: string): UseRoom {
   const [fatal, setFatal] = useState<string | null>(null);
 
   const socketRef = useRef<WebSocket | null>(null);
+  /**
+   * Signal subscribers live in a ref so a reconnect doesn't drop them, and so
+   * arriving signals never trigger a React render — they're 20-30/sec in the
+   * relay fallback.
+   */
+  const signalHandlers = useRef(new Set<(from: Seat, data: unknown) => void>());
   const heartbeatRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const retryRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const backoffRef = useRef(500);
@@ -162,6 +173,18 @@ export function useRoom(code: string, name: string): UseRoom {
           setError(null);
           return;
         }
+        if (message.t === "signal") {
+          // Deliberately not React state: these are high-frequency and the
+          // realtime layer consumes them imperatively.
+          for (const handler of signalHandlers.current) {
+            try {
+              handler(message.from, message.data);
+            } catch (err) {
+              console.error("[room] signal handler threw", err);
+            }
+          }
+          return;
+        }
         if (message.t === "error") {
           if (message.fatal) {
             stoppedRef.current = true;
@@ -219,5 +242,21 @@ export function useRoom(code: string, name: string): UseRoom {
     send({ t: "rematch" });
   }, [send]);
 
-  return { snapshot, connection, error, fatal, sendMove, requestRematch };
+  const sendSignal = useCallback(
+    (data: unknown) => {
+      // Dropped silently while reconnecting: signalling retries on its own and
+      // game traffic is stale by the time a socket comes back anyway.
+      send({ t: "signal", data });
+    },
+    [send]
+  );
+
+  const onSignal = useCallback((handler: (from: Seat, data: unknown) => void) => {
+    signalHandlers.current.add(handler);
+    return () => {
+      signalHandlers.current.delete(handler);
+    };
+  }, []);
+
+  return { snapshot, connection, error, fatal, sendMove, requestRematch, sendSignal, onSignal };
 }

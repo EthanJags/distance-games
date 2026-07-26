@@ -1,94 +1,181 @@
 @import "tailwindcss";
 
 /*
-  "Longwave" — the visual system for Distance Games.
-  Two people, one board, a wire between them. Deep signal-chart navy, hairline
-  grids, and exactly two saturated colours: the two stations.
+  "Werkbund" — the visual system for Distance Games.
 
-  Seat 0 is ALWAYS amber. Seat 1 is ALWAYS cyan. In every game, on every screen.
-  Players learn their colour once and it never moves.
+  Bauhaus, held strictly: paper, black rule, and the three primaries. No
+  gradients, no rounded corners, no decorative colour. Every hue carries one
+  job and nothing else.
+
+    red    — seat 0. Always. In every game, on every screen.
+    blue   — seat 1. Always.
+    yellow — never a player. Yellow is the affordance: the hint, the hover,
+             the thing the interface wants your eye to land on.
+    black  — structure and damage. Rules, frames, hits, sunk hulls.
+
+  Seat tokens are circles for both players — colour alone carries the seat, so
+  keep red and blue far enough apart in every context that they never have to be
+  told apart by shape.
 */
 :root {
-  --ink: #0b1220;
-  --ink-raised: #121c30;
-  --ink-sunken: #080d18;
-  --line: #22314c;
-  --line-bright: #35496d;
-  --haze: #8ca0c0;
-  --paper: #e6edf8;
+  --paper: #f0ebdf;
+  --card: #ffffff;
+  --ink: #141310;
+  --muted: #6d6759;
+  --faint: #d5cebc;
 
-  --p0: #ffb23f;
-  --p0-soft: rgba(255, 178, 63, 0.14);
-  --p1: #4ed4e6;
-  --p1-soft: rgba(78, 212, 230, 0.14);
+  --p0: #d5311f;
+  --p0-soft: #f6dbd6;
+  --p1: #1b4a9c;
+  --p1-soft: #d9e1f2;
 
-  --good: #6ee7a8;
-  --bad: #ff6b6b;
+  --accent: #f0b510;
+  --accent-soft: #fbeec4;
 
-  --radius: 4px;
+  /* Bauhaus corners are square. This exists so nothing can quietly round. */
+  --radius: 0px;
 }
 
 @theme inline {
-  --color-ink: var(--ink);
-  --color-ink-raised: var(--ink-raised);
-  --color-ink-sunken: var(--ink-sunken);
-  --color-line: var(--line);
-  --color-line-bright: var(--line-bright);
-  --color-haze: var(--haze);
   --color-paper: var(--paper);
+  --color-card: var(--card);
+  --color-ink: var(--ink);
+  --color-muted: var(--muted);
+  --color-faint: var(--faint);
   --color-p0: var(--p0);
   --color-p1: var(--p1);
-  --color-good: var(--good);
-  --color-bad: var(--bad);
+  --color-accent: var(--accent);
 
-  --font-sans: var(--font-geist-sans);
-  --font-mono: var(--font-geist-mono);
-  --font-display: var(--font-bricolage);
+  --font-sans: var(--font-jost);
+  --font-mono: var(--font-mono-grid);
+  --font-display: var(--font-jost);
 }
 
-html {
-  color-scheme: dark;
+@layer base {
+  html {
+    color-scheme: light;
+    scroll-behavior: smooth;
+  }
+
+  body {
+    background-color: var(--paper);
+    color: var(--ink);
+    font-family: var(--font-sans), system-ui, sans-serif;
+  }
 }
 
-body {
-  background-color: var(--ink);
-  /* Faint chart grid — the boards sit on graph paper, not a void. */
-  background-image:
-    linear-gradient(rgba(53, 73, 109, 0.16) 1px, transparent 1px),
-    linear-gradient(90deg, rgba(53, 73, 109, 0.16) 1px, transparent 1px);
-  background-size: 32px 32px;
-  background-position: center top;
-  color: var(--paper);
-  font-family: var(--font-sans), system-ui, sans-serif;
+/*
+  Everything below lives in `components` on purpose. Tailwind's utilities sit in
+  a later layer, so `class="eyebrow text-[var(--ink)]"` lets the utility win.
+  Unlayered, these rules would beat every utility in the codebase regardless of
+  specificity, and that colour override would silently do nothing.
+*/
+@layer components {
+  /* ---- type -------------------------------------------------------------- */
+
+  /* Codes, coordinates, scores. Always mono, always tabular. */
+  .tabular {
+    font-family: var(--font-mono), ui-monospace, monospace;
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* Small structural labels. Bayer set these in caps and tracked them wide. */
+  .eyebrow {
+    font-family: var(--font-sans), system-ui, sans-serif;
+    font-size: 0.6875rem;
+    font-weight: 600;
+    letter-spacing: 0.2em;
+    text-transform: uppercase;
+    color: var(--muted);
+  }
+
+  /*
+    Headlines are lowercase — Herbert Bayer's universal alphabet, "wir schreiben
+    alles klein". Caps are reserved for the small tracked labels above, which is
+    exactly the inversion the Bauhaus printshop used.
+  */
+  .display {
+    font-family: var(--font-display), system-ui, sans-serif;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+    text-transform: lowercase;
+  }
+
+  /* ---- structure --------------------------------------------------------- */
+
+  /* The frame: 2px black rule, square corners. The one container in the system. */
+  .frame {
+    border: 2px solid var(--ink);
+    background-color: var(--card);
+  }
+
+  .frame-sunken {
+    border: 2px solid var(--ink);
+    background-color: var(--paper);
+  }
+
+  /* Flat offset block. The only "shadow" allowed — no blur, no opacity. */
+  .block-shadow {
+    box-shadow: 4px 4px 0 0 var(--ink);
+  }
+
+  .block-shadow-sm {
+    box-shadow: 3px 3px 0 0 var(--ink);
+  }
+
+  /* Press: the element travels onto its own shadow. */
+  .press {
+    transition:
+      transform 90ms ease-out,
+      box-shadow 90ms ease-out,
+      background-color 120ms ease-out,
+      color 120ms ease-out;
+  }
+  .press:active:not(:disabled) {
+    transform: translate(3px, 3px);
+    box-shadow: 0 0 0 0 var(--ink);
+  }
+
+  /* ---- motion ------------------------------------------------------------ */
+
+  .traverse {
+    animation: traverse 3.2s cubic-bezier(0.65, 0, 0.35, 1) infinite;
+  }
+
+  .animate-drop {
+    animation: drop-in 240ms cubic-bezier(0.4, 1.3, 0.6, 1) both;
+  }
+
+  .animate-pop {
+    animation: pop-in 180ms cubic-bezier(0.3, 1.5, 0.6, 1) both;
+  }
+
+  .animate-flash {
+    animation: flash 900ms steps(1, end) 3;
+  }
+
+  .animate-mark {
+    animation: mark 700ms steps(1, end) 4;
+  }
 }
 
-/* Utility type: room codes, coordinates, scores. Always mono, always tracked out. */
-.tabular {
-  font-family: var(--font-mono), ui-monospace, monospace;
-  font-variant-numeric: tabular-nums;
-}
-
-.eyebrow {
-  font-family: var(--font-mono), ui-monospace, monospace;
-  font-size: 0.6875rem;
-  letter-spacing: 0.18em;
-  text-transform: uppercase;
-  color: var(--haze);
-}
-
-/* The signature element: the wire between two stations. */
-@keyframes wire-pulse {
-  0%,
-  100% {
-    opacity: 0.35;
+/*
+  The connector: a yellow block travelling the rule between two stations.
+  Live when both players are connected, stalled when someone drops.
+*/
+@keyframes traverse {
+  0% {
+    left: 0;
+    transform: translate(0, -50%);
   }
   50% {
-    opacity: 1;
+    left: 100%;
+    transform: translate(-100%, -50%);
   }
-}
-
-.wire-live {
-  animation: wire-pulse 2.4s ease-in-out infinite;
+  100% {
+    left: 0;
+    transform: translate(0, -50%);
+  }
 }
 
 @keyframes drop-in {
@@ -102,12 +189,10 @@ body {
 
 @keyframes pop-in {
   from {
-    transform: scale(0.4);
-    opacity: 0;
+    transform: scale(0.3);
   }
   to {
     transform: scale(1);
-    opacity: 1;
   }
 }
 
@@ -117,28 +202,36 @@ body {
     opacity: 1;
   }
   50% {
-    opacity: 0.25;
+    opacity: 0.2;
   }
 }
 
-.animate-drop {
-  animation: drop-in 260ms cubic-bezier(0.4, 1.4, 0.6, 1) both;
+/* Yellow is the attention colour, so "look here" is a yellow keyline blinking. */
+@keyframes mark {
+  0%,
+  100% {
+    box-shadow: inset 0 0 0 3px var(--accent);
+  }
+  50% {
+    box-shadow: inset 0 0 0 3px transparent;
+  }
 }
 
-.animate-pop {
-  animation: pop-in 200ms cubic-bezier(0.3, 1.5, 0.6, 1) both;
-}
-
-.animate-flash {
-  animation: flash 900ms ease-in-out 3;
-}
-
+/*
+  Focus stays unlayered so nothing can out-cascade it. Black, offset clear of
+  the element so it lands on paper and stays visible on every surface in the
+  system — including the black ones.
+*/
 *:focus-visible {
-  outline: 2px solid var(--p1);
-  outline-offset: 2px;
+  outline: 3px solid var(--ink);
+  outline-offset: 3px;
 }
 
 @media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+
   *,
   *::before,
   *::after {

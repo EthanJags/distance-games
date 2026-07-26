@@ -2,9 +2,29 @@
 
 import { useRouter } from "next/navigation";
 import { useState, useSyncExternalStore } from "react";
-import { Button, Eyebrow } from "@/components/ui";
+import { Account } from "@/components/Account";
+import { GamePlate, HeroPlate } from "@/components/plates";
+import { Button, buttonClass, Eyebrow, SectionRule } from "@/components/ui";
 import { normalizeCode } from "@/lib/room";
 import { getServerName, getStoredName, storeName, subscribeName } from "@/lib/useRoom";
+
+/*
+  The landing page.
+
+  Proportion is the whole job here, so the numbers are deliberate rather than
+  incidental:
+
+  - One dominant element. The headline is the poster; the plate is subordinate
+    art at 4 of 12 columns, top-aligned so it hangs from the same line the
+    headline starts on. Vertically centring it made 220px of geometry outweigh
+    the sentence, which is backwards.
+  - Unequal columns. 7 / 4 with a gutter column between reads as a decision;
+    the 1.35fr / 1fr it replaced read as an accident.
+  - Rhythm over uniformity. Space inside a group is small (7), between a header
+    and its content medium (7), and between sections large (24). Every gap the
+    eye crosses should tell it how far it has travelled.
+  - One measure for prose. 46ch — long enough to read, short enough to scan.
+*/
 
 export type GameCard = {
   id: string;
@@ -69,88 +89,134 @@ export function Lobby({ games }: { games: GameCard[] }) {
     }
   }
 
-  return (
-    <main className="mx-auto w-full max-w-4xl px-5 pb-20 pt-12 sm:pt-20">
-      <header>
-        <Eyebrow>Real-time · two players</Eyebrow>
-        <h1
-          className="mt-4 text-5xl leading-[0.95] tracking-tight sm:text-7xl"
-          style={{ fontFamily: "var(--font-display)", fontWeight: 800 }}
-        >
-          Two players.
-          <br />
-          One board.
-          <br />
-          <span style={{ color: "var(--p1)" }}>Any distance.</span>
-        </h1>
+  // No width here on purpose: each caller sets its own, and a `w-full` baked in
+  // would fight the room-code field's fixed width in an order-dependent way.
+  const field =
+    "border-2 border-[var(--ink)] bg-[var(--card)] px-3 py-2.5 text-[var(--ink)] " +
+    "placeholder:text-[var(--muted)] focus:bg-[var(--accent-soft)]";
 
-        {/* The wire — the same motif that shows presence inside a room. */}
-        <div className="mt-9 flex items-center gap-3" aria-hidden>
-          <span
-            className="size-3 shrink-0 rounded-full"
-            style={{ backgroundColor: "var(--p0)" }}
-          />
-          <svg className="wire-live h-2 flex-1" preserveAspectRatio="none" viewBox="0 0 100 2">
-            <line x1="0" y1="1" x2="100" y2="1" stroke="var(--line-bright)" strokeWidth="1" />
-          </svg>
-          <span
-            className="size-3 shrink-0 rounded-full"
-            style={{ backgroundColor: "var(--p1)" }}
-          />
+  return (
+    <main className="mx-auto w-full max-w-[70rem] px-6 pb-24">
+      {/* ---- masthead ----------------------------------------------------- */}
+      <div className="flex items-center justify-between gap-4 border-b-2 border-[var(--ink)] py-4">
+        <Eyebrow className="text-[var(--ink)]">Distance Games</Eyebrow>
+        <Eyebrow className="hidden sm:block">Real time · two players · no account</Eyebrow>
+      </div>
+
+      {/* ---- hero --------------------------------------------------------- */}
+      <header className="grid grid-cols-1 gap-12 pt-14 sm:pt-20 lg:grid-cols-12 lg:gap-0">
+        {/* The message: seven columns, and everything in it is one thought. */}
+        <div className="lg:col-span-7">
+          <h1
+            className="display leading-[0.87]"
+            style={{ fontSize: "clamp(2.75rem, 7vw, 5.25rem)", letterSpacing: "-0.03em" }}
+          >
+            Two players.
+            <br />
+            One board.
+            <br />
+            <span className="relative inline-block">
+              <span className="relative z-10">Any distance.</span>
+              {/* The highlight is a flat block behind the words, not a colour on them. */}
+              {/* Sits on the baseline like a marker stroke, not through the x-height. */}
+              <span
+                aria-hidden
+                className="absolute inset-x-[-0.08em] bottom-[0.02em] z-0 h-[0.2em] bg-[var(--accent)]"
+              />
+            </span>
+          </h1>
+
+          <p className="mt-7 max-w-[46ch] text-[1.0625rem] leading-[1.65] text-[var(--muted)]">
+            Pick a game, send the link, and play together in real time. No account, no install.
+            Refresh or lose signal and you drop straight back into your seat.
+          </p>
+
+          {/* The one input the hero needs: who your opponent will see. */}
+          <div className="mt-9 max-w-[22rem]">
+            <label htmlFor="name" className="eyebrow mb-2 block text-[var(--ink)]">
+              Your name
+            </label>
+            <input
+              id="name"
+              value={name}
+              onChange={(e) => persistName(e.target.value)}
+              placeholder="What should your opponent see?"
+              maxLength={20}
+              className={`w-full ${field}`}
+            />
+          </div>
+
+          {/*
+            Two calls to action, weighted. Starting a game is the path we want;
+            joining is for people who already have a code, so it takes the
+            outlined treatment. Both are links — the real controls are the
+            sections they scroll to, and duplicating those controls here would
+            put two "start" affordances on one page.
+          */}
+          <div className="mt-8 flex flex-wrap items-center gap-3">
+            <a href="#start" className={buttonClass("primary")}>
+              Start a game
+            </a>
+            <a href="#join" className={buttonClass("ghost")}>
+              Join a game
+            </a>
+          </div>
         </div>
-        <div className="mt-2 flex justify-between">
+
+        {/* The art: four of twelve columns, top-aligned, deliberately subordinate. */}
+        <div className="lg:col-span-4 lg:col-start-9 lg:pt-2">
+          <div className="frame block-shadow mx-auto max-w-[19rem] lg:mx-0 lg:max-w-none">
+            <HeroPlate />
+          </div>
+        </div>
+      </header>
+
+      {/* ---- the connector: closes the hero, opens the page ---------------- */}
+      <div className="mt-20 border-t-2 border-[var(--ink)] pt-5">
+        <div className="flex items-center gap-4" aria-hidden>
+          <span className="size-5 shrink-0 rounded-full border-2 border-[var(--ink)] bg-[var(--p0)]" />
+          <span className="relative h-3 flex-1">
+            <span className="absolute left-0 top-1/2 h-[3px] w-full -translate-y-1/2 bg-[var(--ink)]" />
+            <span className="traverse absolute top-1/2 block size-3 bg-[var(--accent)]" />
+          </span>
+          <span className="size-5 shrink-0 rounded-full border-2 border-[var(--ink)] bg-[var(--p1)]" />
+        </div>
+        <div className="mt-2.5 flex justify-between gap-4">
           <Eyebrow>You</Eyebrow>
           <Eyebrow>Whoever you send the link to</Eyebrow>
         </div>
+      </div>
 
-        <p className="mt-8 max-w-lg text-[var(--haze)]">
-          Pick a game, send the link, and play together in real time. No account, no install.
-          Refresh or lose signal and you drop straight back into your seat.
-        </p>
-      </header>
-
-      <section className="mt-12" aria-labelledby="your-name">
-        <label htmlFor="name" id="your-name" className="eyebrow block">
-          Your name
-        </label>
-        <input
-          id="name"
-          value={name}
-          onChange={(e) => persistName(e.target.value)}
-          placeholder="What should your opponent see?"
-          maxLength={20}
-          className="mt-2 w-full max-w-sm rounded-[var(--radius)] border border-[var(--line)] bg-[var(--ink-raised)] px-3 py-2 text-[var(--paper)] placeholder:text-[var(--haze)]/60 focus:border-[var(--line-bright)]"
-        />
-      </section>
-
-      <section className="mt-12" aria-labelledby="pick-a-game">
-        <Eyebrow className="mb-4">
+      {/* ---- 01 games ------------------------------------------------------ */}
+      <section id="start" className="mt-24 scroll-mt-8" aria-labelledby="pick-a-game">
+        <SectionRule n="01">
           <span id="pick-a-game">Start a game</span>
-        </Eyebrow>
-        <ul className="grid gap-3 sm:grid-cols-3">
-          {games.map((game) => (
+        </SectionRule>
+        <ul className="mt-7 grid gap-5 sm:grid-cols-2 lg:grid-cols-3">
+          {games.map((game, i) => (
             <li key={game.id}>
               <button
                 onClick={() => startGame(game.id)}
                 disabled={busy !== null}
-                className="group flex h-full w-full flex-col rounded-[var(--radius)] border border-[var(--line)] bg-[var(--ink-raised)] p-4 text-left transition-colors hover:border-[var(--p1)] disabled:opacity-50"
+                className="press group block-shadow flex h-full w-full flex-col border-2 border-[var(--ink)]
+                           bg-[var(--card)] text-left hover:bg-[var(--accent-soft)]
+                           disabled:opacity-45 disabled:shadow-none"
               >
-                <span
-                  className="text-xl"
-                  style={{ fontFamily: "var(--font-display)", fontWeight: 700 }}
-                >
-                  {game.name}
+                <span className="block border-b-2 border-[var(--ink)]">
+                  <GamePlate id={game.id} index={i} />
                 </span>
-                <span className="mt-1 text-sm" style={{ color: "var(--p1)" }}>
-                  {game.tagline}
-                </span>
-                <span className="mt-3 flex-1 text-sm leading-relaxed text-[var(--haze)]">
-                  {game.blurb}
-                </span>
-                <span className="eyebrow mt-4 flex items-center justify-between">
-                  <span className="tabular">~{game.estMinutes} min</span>
-                  <span className="text-[var(--paper)] opacity-0 transition-opacity group-hover:opacity-100">
-                    {busy === game.id ? "Starting…" : "Start →"}
+
+                <span className="flex flex-1 flex-col p-5">
+                  <span className="display text-[1.5rem] leading-none">{game.name}</span>
+                  <span className="eyebrow mt-2.5 text-[var(--ink)]">{game.tagline}</span>
+                  <span className="mt-3.5 flex-1 text-sm leading-[1.6] text-[var(--muted)]">
+                    {game.blurb}
+                  </span>
+                  <span className="mt-6 flex items-center justify-between border-t-2 border-[var(--ink)] pt-3">
+                    <span className="eyebrow tabular">~{game.estMinutes} min</span>
+                    <span className="eyebrow text-[var(--ink)]">
+                      {busy === game.id ? "Starting…" : "Start →"}
+                    </span>
                   </span>
                 </span>
               </button>
@@ -159,29 +225,55 @@ export function Lobby({ games }: { games: GameCard[] }) {
         </ul>
       </section>
 
-      <section className="mt-10" aria-labelledby="join-a-game">
-        <Eyebrow className="mb-3">
-          <span id="join-a-game">Or join with a code</span>
-        </Eyebrow>
-        <form onSubmit={joinGame} className="flex flex-wrap gap-2">
-          <input
-            value={joinCode}
-            onChange={(e) => setJoinCode(normalizeCode(e.target.value))}
-            placeholder="ABC123"
-            aria-label="Room code"
-            className="tabular w-40 rounded-[var(--radius)] border border-[var(--line)] bg-[var(--ink-raised)] px-3 py-2 text-lg uppercase tracking-[0.2em] text-[var(--paper)] placeholder:text-[var(--haze)]/50 focus:border-[var(--line-bright)]"
-          />
-          <Button type="submit" variant="ghost" disabled={busy !== null}>
-            {busy === "join" ? "Checking…" : "Join"}
-          </Button>
-        </form>
+      {/* ---- 02 join ------------------------------------------------------- */}
+      <section id="join" className="mt-24 scroll-mt-8" aria-labelledby="join-a-game">
+        <SectionRule n="02">
+          <span id="join-a-game">Already have a code?</span>
+        </SectionRule>
+        <div className="mt-7 grid gap-8 md:grid-cols-12 md:items-end">
+          <form onSubmit={joinGame} className="flex flex-wrap items-stretch gap-3 md:col-span-6">
+            <input
+              value={joinCode}
+              onChange={(e) => setJoinCode(normalizeCode(e.target.value))}
+              placeholder="ABC123"
+              aria-label="Room code"
+              className={`tabular w-[10.5rem] text-lg uppercase tracking-[0.22em] ${field}`}
+            />
+            <Button type="submit" disabled={busy !== null}>
+              {busy === "join" ? "Checking…" : "Join"}
+            </Button>
+          </form>
+          <p className="max-w-[42ch] text-sm leading-[1.6] text-[var(--muted)] md:col-span-5 md:col-start-8">
+            Six characters, from whoever started the room. Opening their link does the same thing.
+          </p>
+        </div>
       </section>
 
       {error ? (
-        <p className="mt-6 text-sm" style={{ color: "var(--bad)" }} role="alert">
-          {error}
+        <p className="mt-10" role="alert">
+          <span className="inline-block bg-[var(--p0)] px-3 py-1.5 text-sm font-medium text-white">
+            {error}
+          </span>
         </p>
       ) : null}
+
+      {/* ---- 03 account --------------------------------------------------- */}
+      <section id="record" className="mt-24 scroll-mt-8" aria-labelledby="your-record">
+        <SectionRule n="03">
+          <span id="your-record">Your record</span>
+        </SectionRule>
+        <Account defaultName={name} />
+      </section>
+
+      <footer className="mt-28 flex items-center justify-between border-t-2 border-[var(--ink)] pt-4">
+        <Eyebrow>Distance Games</Eyebrow>
+        {/* The brand mark, echoing the masthead bar: three blocks, not two seats. */}
+        <span className="flex items-center gap-1.5" aria-hidden>
+          <span className="size-3 bg-[var(--p0)]" />
+          <span className="size-3 bg-[var(--accent)]" />
+          <span className="size-3 bg-[var(--p1)]" />
+        </span>
+      </footer>
     </main>
   );
 }

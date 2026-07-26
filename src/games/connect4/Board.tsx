@@ -1,9 +1,9 @@
 "use client";
 
 import { useMemo, useState } from "react";
-import { Eyebrow, Panel, StatusLine } from "@/components/ui";
+import { Eyebrow, Panel, SeatMark, StatusLine } from "@/components/ui";
 import type { BoardProps } from "@/games/types";
-import { seatColor } from "@/games/types";
+import { seatColor, seatColorSoft } from "@/games/types";
 import type { Connect4State } from "./engine";
 import { C4_COLS, C4_ROWS } from "./engine";
 
@@ -14,6 +14,10 @@ const ROWS = Array.from({ length: C4_ROWS }, (_, r) => r);
  * Connect Four. The server owns the board: this renders `view`, sends
  * `{ col }`, and waits. The only local state is which column the pointer or
  * keyboard focus is on, so we can show a ghost disc where it would land.
+ *
+ * Drawn as a printed chart: paper cells ruled apart by 2px black lines. Discs
+ * carry both channels of identity — seat colour and seat shape, so a square is
+ * always seat 0 and a circle always seat 1, even in greyscale.
  */
 export default function Connect4Board({
   view,
@@ -41,16 +45,19 @@ export default function Connect4Board({
     [board],
   );
 
-  const myColor = seatColor(seat);
   const canPlay = isMyTurn && !result.over;
   const ghostIndex = canPlay && hoverCol !== null ? landings[hoverCol] : -1;
 
   return (
     <div className="mx-auto w-full max-w-[34rem]">
-      <Panel className="p-2 sm:p-3">
-        {/* The recessed playing surface. Clipped so dropping discs enter from the edge. */}
-        <div className="overflow-hidden rounded-[var(--radius)] bg-[var(--ink-sunken)] p-1.5 sm:p-2">
-          <div className="grid grid-cols-7 gap-1 sm:gap-1.5">
+      <Panel className="block-shadow p-2 sm:p-3">
+        {/*
+          The recessed chart. The grid's own gaps are the black rules: cells sit
+          on paper, the container behind them is ink. Clipped so dropping discs
+          enter from the edge.
+        */}
+        <div className="frame-sunken overflow-hidden">
+          <div className="grid grid-cols-7 gap-[2px] bg-[var(--ink)]">
             {COLS.map((c) => {
               const full = landings[c] === -1;
               const disabled = !canPlay || full;
@@ -69,12 +76,9 @@ export default function Connect4Board({
                   onPointerLeave={() => setHoverCol((h) => (h === c ? null : h))}
                   onFocus={() => setHoverCol(c)}
                   onBlur={() => setHoverCol((h) => (h === c ? null : h))}
-                  className={`flex flex-col gap-1 rounded-[var(--radius)] p-0.5 transition-colors focus-visible:[outline-offset:-2px] sm:gap-1.5 ${
+                  className={`flex flex-col gap-[2px] bg-[var(--ink)] focus-visible:[outline-offset:-3px] ${
                     disabled ? "cursor-default" : "cursor-pointer"
                   }`}
-                  style={{
-                    backgroundColor: armed ? "rgba(53,73,109,0.18)" : "transparent",
-                  }}
                 >
                   {ROWS.map((r) => {
                     const idx = r * C4_COLS + c;
@@ -85,17 +89,27 @@ export default function Connect4Board({
                     return (
                       <span
                         key={idx}
-                        className="relative block aspect-square w-full rounded-full bg-[var(--ink)] ring-1 ring-inset ring-[var(--line)]"
+                        className={`relative block aspect-square w-full transition-colors ${
+                          idx === lastMove ? "animate-mark" : ""
+                        }`}
+                        style={{
+                          backgroundColor: armed
+                            ? "var(--accent-soft)"
+                            : "var(--paper)",
+                        }}
                       >
-                        {/* Ghost: a pure hover affordance, never an optimistic disc. */}
+                        {/*
+                          Ghost: a pure hover affordance, never an optimistic
+                          disc — so it is yellow, the affordance colour, and not
+                          the seat's.
+                        */}
                         {idx === ghostIndex ? (
                           <span
                             aria-hidden
-                            className="absolute inset-[8%] rounded-full"
+                            className="absolute inset-[12%] rounded-full"
                             style={{
-                              backgroundColor: myColor,
-                              opacity: 0.24,
-                              boxShadow: `inset 0 0 0 1px ${myColor}`,
+                              backgroundColor: "var(--accent-soft)",
+                              boxShadow: "inset 0 0 0 2px var(--accent)",
                             }}
                           />
                         ) : null}
@@ -108,28 +122,25 @@ export default function Connect4Board({
                               idx === lastMove ? "animate-drop" : ""
                             }`}
                           >
+                            {/*
+                              Both seats are discs here. Connect Four's pieces
+                              are round objects that fall — a square sliding down
+                              a column reads as a bug, so this game drops the
+                              shape channel and leans on colour alone. The seat
+                              marks on the chips above the board still carry it.
+                              Losing lines go pale rather than transparent.
+                            */}
                             <span
-                              className={`absolute inset-[8%] block rounded-full ${
+                              className={`absolute inset-[12%] block rounded-full ${
                                 isWinner ? "animate-flash" : ""
                               }`}
                               style={{
-                                backgroundColor: seatColor(cell),
-                                opacity: dimmed ? 0.38 : 1,
-                                boxShadow: isWinner
-                                  ? "0 0 0 2px var(--paper)"
-                                  : "inset 0 0 0 1px rgba(8,13,24,0.35)",
+                                backgroundColor: dimmed
+                                  ? seatColorSoft(cell)
+                                  : seatColor(cell),
+                                boxShadow: `inset 0 0 0 ${isWinner ? 3 : 2}px var(--ink)`,
                               }}
                             />
-                            {idx === lastMove && !isWinner ? (
-                              <span
-                                aria-hidden
-                                className="absolute left-1/2 top-1/2 block size-[20%] -translate-x-1/2 -translate-y-1/2 rounded-full"
-                                style={{
-                                  backgroundColor: "var(--ink-sunken)",
-                                  opacity: dimmed ? 0.3 : 0.55,
-                                }}
-                              />
-                            ) : null}
                           </span>
                         ) : null}
                       </span>
@@ -140,38 +151,48 @@ export default function Connect4Board({
             })}
           </div>
 
-          {/* Column labels, aligned to the grid above. */}
-          <div className="mt-1.5 grid grid-cols-7 gap-1 sm:gap-1.5" aria-hidden>
-            {COLS.map((c) => (
-              <span
-                key={c}
-                className="tabular block text-center text-[0.625rem] leading-none transition-colors"
-                style={{
-                  color: canPlay && hoverCol === c ? myColor : "var(--line-bright)",
-                }}
-              >
-                {c + 1}
-              </span>
-            ))}
+          {/* Column labels, ruled off as the chart's own footer row. */}
+          <div
+            className="grid grid-cols-7 gap-[2px] border-t-2 border-[var(--ink)] bg-[var(--ink)]"
+            aria-hidden
+          >
+            {COLS.map((c) => {
+              const lit = canPlay && hoverCol === c;
+              return (
+                <span
+                  key={c}
+                  className="tabular block py-1 text-center text-[0.625rem] leading-none transition-colors"
+                  style={{
+                    backgroundColor: lit ? "var(--accent)" : "var(--paper)",
+                    color: lit ? "var(--ink)" : "var(--muted)",
+                  }}
+                >
+                  {c + 1}
+                </span>
+              );
+            })}
           </div>
         </div>
       </Panel>
 
-      <div className="mt-2 flex items-baseline justify-between gap-3">
+      <div className="mt-3 flex items-center justify-between gap-3">
         <Eyebrow>
           Move <span className="tabular">{moveCount}</span>
         </Eyebrow>
-        <Eyebrow>
-          {result.over
-            ? "Board closed"
-            : canPlay
-              ? "Pick a column"
-              : "Opponent to drop"}
-        </Eyebrow>
+        <div className="flex items-center gap-2">
+          {canPlay ? <SeatMark seat={seat} size={9} /> : null}
+          <Eyebrow>
+            {result.over
+              ? "Board closed"
+              : canPlay
+                ? "Pick a column"
+                : "Opponent to drop"}
+          </Eyebrow>
+        </div>
       </div>
 
       {error ? (
-        <div className="mt-1.5">
+        <div className="mt-2">
           <StatusLine tone="error">{error}</StatusLine>
         </div>
       ) : null}

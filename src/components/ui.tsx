@@ -5,7 +5,7 @@ import type { PlayerMeta, Seat } from "@/games/types";
 import { seatColor } from "@/games/types";
 
 /**
- * Shared primitives for the "Longwave" system. Game boards should build from
+ * Shared primitives for the "Werkbund" system. Game boards should build from
  * these so twelve games still read as one product.
  */
 
@@ -18,19 +18,73 @@ export function Panel({
   className?: string;
   inset?: boolean;
 }) {
-  return (
-    <div
-      className={`rounded-[var(--radius)] border border-[var(--line)] ${
-        inset ? "bg-[var(--ink-sunken)]" : "bg-[var(--ink-raised)]"
-      } ${className}`}
-    >
-      {children}
-    </div>
-  );
+  return <div className={`${inset ? "frame-sunken" : "frame"} ${className}`}>{children}</div>;
 }
 
 export function Eyebrow({ children, className = "" }: { children: ReactNode; className?: string }) {
   return <div className={`eyebrow ${className}`}>{children}</div>;
+}
+
+/**
+ * A section header: a big constructivist numeral, a rule, and a label. The
+ * numbering is the navigation on a page with no chrome.
+ */
+export function SectionRule({ n, children }: { n: string; children: ReactNode }) {
+  return (
+    <div className="flex items-center gap-3 border-b-2 border-[var(--ink)] pb-2">
+      <span className="tabular text-sm leading-none text-[var(--ink)]">{n}</span>
+      <span className="h-2 w-2 shrink-0 bg-[var(--accent)]" aria-hidden />
+      <Eyebrow className="flex-1 text-[var(--ink)]">{children}</Eyebrow>
+    </div>
+  );
+}
+
+/**
+ * The seat mark. Both seats are circles; colour alone carries the seat.
+ */
+export function SeatMark({
+  seat,
+  size = 10,
+  hollow = false,
+}: {
+  seat: Seat;
+  size?: number;
+  hollow?: boolean;
+}) {
+  const color = seatColor(seat);
+  return (
+    <span
+      aria-hidden
+      className="block shrink-0"
+      style={{
+        width: size,
+        height: size,
+        borderRadius: "50%",
+        backgroundColor: hollow ? "transparent" : color,
+        boxShadow: `inset 0 0 0 ${hollow ? 2 : 1}px ${hollow ? color : "var(--ink)"}`,
+      }}
+    />
+  );
+}
+
+/**
+ * The button's styling, exported so an anchor can wear it and be pixel-identical
+ * to a real button. Hero CTAs are links to sections, not actions, and should
+ * stay links — but they must not look like second-class ones.
+ */
+export function buttonClass(variant: "primary" | "ghost" | "seat" = "primary") {
+  const base =
+    "press inline-flex items-center justify-center gap-2 border-2 border-[var(--ink)] px-4 py-2 text-sm font-semibold uppercase tracking-[0.12em] " +
+    "disabled:cursor-not-allowed disabled:border-[var(--faint)] disabled:bg-transparent disabled:text-[var(--muted)] disabled:shadow-none";
+
+  const styles =
+    variant === "ghost"
+      ? "bg-transparent text-[var(--ink)] hover:bg-[var(--accent)]"
+      : variant === "seat"
+        ? "block-shadow-sm text-white"
+        : "block-shadow-sm bg-[var(--ink)] text-[var(--paper)] hover:bg-[var(--p1)]";
+
+  return `${base} ${styles}`;
 }
 
 type ButtonProps = {
@@ -54,20 +108,8 @@ export function Button({
   className = "",
   title,
 }: ButtonProps) {
-  const base =
-    "inline-flex items-center justify-center gap-2 rounded-[var(--radius)] px-4 py-2 text-sm font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-40";
-
-  const styles =
-    variant === "ghost"
-      ? "border border-[var(--line)] text-[var(--paper)] hover:border-[var(--line-bright)] hover:bg-[var(--ink-raised)]"
-      : variant === "seat"
-        ? "border text-[var(--ink)] font-semibold"
-        : "bg-[var(--paper)] text-[var(--ink)] hover:bg-white";
-
   const seatStyle =
-    variant === "seat" && seat !== undefined
-      ? { backgroundColor: seatColor(seat), borderColor: seatColor(seat) }
-      : undefined;
+    variant === "seat" && seat !== undefined ? { backgroundColor: seatColor(seat) } : undefined;
 
   return (
     <button
@@ -76,14 +118,14 @@ export function Button({
       disabled={disabled}
       title={title}
       style={seatStyle}
-      className={`${base} ${styles} ${className}`}
+      className={`${buttonClass(variant)} ${className}`}
     >
       {children}
     </button>
   );
 }
 
-/** A player's identity chip. Colour is derived from seat, never from anything else. */
+/** A player's identity chip. Colour and shape are derived from seat, never from anything else. */
 export function PlayerChip({
   player,
   seat,
@@ -102,25 +144,17 @@ export function PlayerChip({
   const color = seatColor(seat);
   return (
     <div
-      className="flex min-w-0 items-center gap-2.5 rounded-[var(--radius)] border px-3 py-2 transition-colors"
+      className="flex min-w-0 items-center gap-2.5 border-2 px-3 py-2 transition-colors"
       style={{
-        borderColor: active ? color : "var(--line)",
-        backgroundColor: active ? (seat === 0 ? "var(--p0-soft)" : "var(--p1-soft)") : "transparent",
+        borderColor: "var(--ink)",
+        backgroundColor: active ? (seat === 0 ? "var(--p0-soft)" : "var(--p1-soft)") : "var(--card)",
       }}
     >
-      <span
-        aria-hidden
-        className="size-2.5 shrink-0 rounded-full"
-        style={{
-          backgroundColor: connected ? color : "transparent",
-          border: `1.5px solid ${color}`,
-          opacity: connected ? 1 : 0.45,
-        }}
-      />
+      <SeatMark seat={seat} size={12} hollow={!connected} />
       <span className="min-w-0 flex-1">
-        <span className="block truncate text-sm leading-tight">
-          {player ? player.name : <span className="text-[var(--haze)] italic">Open seat</span>}
-          {isYou && player ? <span className="text-[var(--haze)]"> (you)</span> : null}
+        <span className="block truncate text-sm font-medium leading-tight">
+          {player ? player.name : <span className="text-[var(--muted)]">Open seat</span>}
+          {isYou && player ? <span className="font-normal text-[var(--muted)]"> (you)</span> : null}
         </span>
         <span className="eyebrow block leading-tight" style={{ fontSize: "0.625rem" }}>
           {player ? (connected ? "connected" : "reconnecting…") : "waiting"}
@@ -136,29 +170,37 @@ export function PlayerChip({
 }
 
 /**
- * The wire: a hairline between two stations. Live and pulsing when both players
- * are connected, dim and dashed when someone drops. This is the presence
- * indicator, not decoration.
+ * The connector: a black rule between two stations with a yellow block running
+ * it. The block travels while both players are connected and stops dead when
+ * someone drops. This is the presence indicator, not decoration.
  */
 export function Wire({ live }: { live: boolean }) {
   return (
-    <div className="flex shrink-0 items-center px-1" aria-hidden>
-      <svg width="44" height="10" viewBox="0 0 44 10" className={live ? "wire-live" : ""}>
-        <line
-          x1="0"
-          y1="5"
-          x2="44"
-          y2="5"
-          stroke={live ? "var(--p1)" : "var(--line-bright)"}
-          strokeWidth="1"
-          strokeDasharray={live ? undefined : "3 3"}
+    <div className="flex shrink-0 items-center px-1.5" aria-hidden>
+      <span className="relative block h-3 w-11">
+        <span className="absolute left-0 top-1/2 h-0.5 w-full -translate-y-1/2 bg-[var(--ink)]" />
+        <span
+          className={`absolute top-1/2 block size-2.5 ${live ? "traverse bg-[var(--accent)]" : ""}`}
+          style={
+            live
+              ? undefined
+              : {
+                  left: "50%",
+                  transform: "translate(-50%, -50%)",
+                  backgroundColor: "var(--paper)",
+                  boxShadow: "inset 0 0 0 2px var(--ink)",
+                }
+          }
         />
-      </svg>
+      </span>
     </div>
   );
 }
 
-/** Status line above the board. `tone` tints it when it's your move. */
+/**
+ * Status line above the board. Tone is carried by the block it sits in, not by
+ * coloured text: yellow means attend to this, red means something went wrong.
+ */
 export function StatusLine({
   children,
   tone = "idle",
@@ -166,17 +208,22 @@ export function StatusLine({
   children: ReactNode;
   tone?: "idle" | "active" | "error" | "good";
 }) {
-  const color =
+  const styles =
     tone === "error"
-      ? "var(--bad)"
+      ? "bg-[var(--p0)] text-white"
       : tone === "good"
-        ? "var(--good)"
+        ? "bg-[var(--accent)] text-[var(--ink)]"
         : tone === "active"
-          ? "var(--paper)"
-          : "var(--haze)";
+          ? "bg-[var(--ink)] text-[var(--paper)]"
+          : "text-[var(--muted)]";
+
   return (
-    <p className="text-center text-sm" style={{ color }} role="status" aria-live="polite">
-      {children}
+    <p className="text-center" role="status" aria-live="polite">
+      <span
+        className={`inline-block px-3 py-1 text-sm font-medium tracking-[0.02em] ${styles}`}
+      >
+        {children}
+      </span>
     </p>
   );
 }

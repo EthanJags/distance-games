@@ -9,6 +9,7 @@
  */
 import http from "node:http";
 import { WebSocketServer } from "ws";
+import { headersFromNode, userFromHeaders } from "../src/server/auth";
 import { handleConnection } from "../src/server/session";
 import { adaptWebSocket } from "../src/server/ws-adapter";
 
@@ -26,8 +27,36 @@ const server = http.createServer((req, res) => {
 
 const wss = new WebSocketServer({ server, path: "/api/ws" });
 
-wss.on("connection", (ws) => {
-  handleConnection(adaptWebSocket(ws));
+/*
+  The upgrade request carries the session cookie: cookies are scoped by host,
+  not port, so the cookie the app set on :3000 reaches this server on :3001.
+  Identity is resolved here and handed to the session, exactly as the Vercel
+  route does — the client is never asked who it is.
+*/
+wss.on("connection", (ws, req) => {
+  /*
+    Adapt synchronously, before any await. The adapter starts buffering the
+    moment it attaches its listeners, and the client sends `join` as soon as the
+    socket opens — so resolving the session first would leave that join with no
+    listener at all, and `ws` would drop it. The symptom is precise and easy to
+    misread: anonymous players connect fine (nothing to await) while signed-in
+    players hang forever waiting for a snapshot.
+
+    The Vercel route doesn't have this hazard because it resolves the session
+    before the upgrade, when no socket exists yet to receive anything.
+  */
+  const socket = adaptWebSocket(ws);
+
+  void (async () => {
+    let userId: string | null = null;
+    try {
+      const user = await userFromHeaders(headersFromNode(req.headers));
+      userId = user?.id ?? null;
+    } catch {
+      // No database or no session — play on anonymously.
+    }
+    handleConnection(socket, { userId });
+  })();
 });
 
 server.listen(port, () => {

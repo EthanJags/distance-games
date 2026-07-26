@@ -3,7 +3,7 @@
 import type { CSSProperties } from "react";
 import type { BoardProps, PlayerIndex } from "@/games/types";
 import { seatColor, seatColorSoft } from "@/games/types";
-import { Eyebrow, Panel, StatusLine } from "@/components/ui";
+import { Eyebrow, Panel, SeatMark, StatusLine } from "@/components/ui";
 import type { DotsState } from "./engine";
 import { DB_BOXES, DB_DOTS } from "./engine";
 
@@ -19,6 +19,9 @@ import { DB_BOXES, DB_DOTS } from "./engine";
   HIT_LONG x HIT_SHORT and the line itself overhangs the button to reach dot to
   dot. Targets are inset from the dots by exactly half of HIT_SHORT, which means
   no two neighbouring targets ever overlap.
+
+  Colour follows the house rule: seats are red and blue, and yellow is never a
+  player — it is only ever the affordance, here the line you are about to draw.
 */
 
 /** Percent of the board between two adjacent dots. */
@@ -32,13 +35,12 @@ const HIT_INSET = (GAP - HIT_LONG) / 2;
 const BAR_LEN = (GAP / HIT_LONG) * 100;
 const BAR_OFF = (100 - BAR_LEN) / 2;
 
-const COLOR_WORD: [string, string] = ["Amber", "Cyan"];
+/** Percent of the board taken by one dot in the lattice. */
+const DOT_SIZE = "1.8%";
+/** Percent inset of a claimed box's tint from the dot lines around it. */
+const BOX_INSET = 1.5;
 
-function initialFor(name: string | undefined, seat: PlayerIndex): string {
-  const trimmed = name?.trim();
-  if (trimmed) return trimmed[0].toUpperCase();
-  return COLOR_WORD[seat][0];
-}
+const COLOR_WORD: [string, string] = ["Red", "Blue"];
 
 export default function DotsBoard({
   view,
@@ -51,7 +53,6 @@ export default function DotsBoard({
   error,
 }: BoardProps<DotsState>) {
   const oppSeat: PlayerIndex = seat === 0 ? 1 : 0;
-  const mine = seatColor(seat);
 
   const nameOf = (n: PlayerIndex) => players[n]?.name?.trim() || COLOR_WORD[n];
   const claimedBoxes = new Set(view.lastClaimed);
@@ -107,20 +108,23 @@ export default function DotsBoard({
     let barStyle: CSSProperties;
 
     if (drawnBy !== null) {
-      barClass = `pointer-events-none absolute rounded-full ${thick}${isLast ? " animate-flash" : ""}`;
+      // Drawn lines are the drawing seat's colour; the newest one carries a flat
+      // yellow keyline so "what just happened" is always the yellow thing.
+      barClass = `pointer-events-none absolute ${thick}${isLast ? " animate-flash" : ""}`;
       barStyle = {
         ...bar,
         backgroundColor: seatColor(drawnBy),
-        boxShadow: isLast ? `0 0 9px ${seatColor(drawnBy)}` : undefined,
+        boxShadow: isLast ? "0 0 0 2px var(--accent)" : undefined,
       };
     } else if (playable) {
+      // The preview is yellow, not your seat colour — yellow is the affordance.
       barClass =
-        `pointer-events-none absolute rounded-full bg-[var(--line-bright)] ${thin} ${grow} ` +
-        "opacity-15 transition-all duration-150 group-hover:bg-[var(--hint)] group-hover:opacity-60 " +
-        "group-focus-visible:bg-[var(--hint)] group-focus-visible:opacity-60";
+        `pointer-events-none absolute bg-[var(--faint)] ${thin} ${grow} ` +
+        "transition-all duration-150 group-hover:bg-[var(--accent)] " +
+        "group-focus-visible:bg-[var(--accent)]";
       barStyle = bar;
     } else {
-      barClass = `pointer-events-none absolute rounded-full bg-[var(--line-bright)] opacity-15 ${thin}`;
+      barClass = `pointer-events-none absolute bg-[var(--faint)] ${thin}`;
       barStyle = bar;
     }
 
@@ -132,8 +136,8 @@ export default function DotsBoard({
         aria-disabled={drawnBy === null && !playable ? true : undefined}
         disabled={drawnBy !== null}
         onClick={() => play(type, r, c)}
-        style={{ ...box, "--hint": mine } as CSSProperties}
-        className={`group absolute overflow-visible rounded-[var(--radius)] ${
+        style={box}
+        className={`group absolute overflow-visible ${
           playable ? "cursor-pointer" : "cursor-default"
         }`}
       >
@@ -167,7 +171,7 @@ export default function DotsBoard({
   return (
     <div className="mx-auto flex w-full max-w-[30rem] flex-col gap-3">
       {/* Scoreboard. Boxes, not lines, are what you are counting. */}
-      <Panel className="flex items-center justify-between gap-3 px-3 py-2">
+      <Panel className="block-shadow-sm flex items-center justify-between gap-3 px-3 py-2">
         {([0, 1] as const).map((n) => (
           <div
             key={n}
@@ -175,11 +179,7 @@ export default function DotsBoard({
               n === 1 ? "flex-row-reverse text-right" : ""
             }`}
           >
-            <span
-              aria-hidden
-              className="size-2.5 shrink-0 rounded-[1px]"
-              style={{ backgroundColor: seatColor(n) }}
-            />
+            <SeatMark seat={n} size={12} />
             <div className="min-w-0">
               <Eyebrow className="truncate leading-tight">
                 {nameOf(n)}
@@ -213,35 +213,37 @@ export default function DotsBoard({
                   aria-hidden
                   className="pointer-events-none absolute"
                   style={{
-                    left: `${bc * GAP + 2.5}%`,
-                    top: `${br * GAP + 2.5}%`,
-                    width: `${GAP - 5}%`,
-                    height: `${GAP - 5}%`,
+                    left: `${bc * GAP + BOX_INSET}%`,
+                    top: `${br * GAP + BOX_INSET}%`,
+                    width: `${GAP - BOX_INSET * 2}%`,
+                    height: `${GAP - BOX_INSET * 2}%`,
                   }}
                 >
                   {o !== null ? (
                     <div
-                      className={`flex h-full w-full items-center justify-center rounded-[var(--radius)] ${
+                      className={`flex h-full w-full items-center justify-center ${
                         claimedBoxes.has(i) ? "animate-pop" : ""
                       }`}
                       style={{ backgroundColor: seatColorSoft(o) }}
                     >
+                      {/* The owner's token, keylined in black so it holds its
+                          edge against the soft tint of its own box. */}
                       <span
-                        className="tabular font-semibold leading-none opacity-80"
+                        className="block rounded-full"
                         style={{
-                          color: seatColor(o),
-                          fontSize: "clamp(0.65rem, 3.2vw, 1.05rem)",
+                          width: "36%",
+                          aspectRatio: "1",
+                          backgroundColor: seatColor(o),
+                          boxShadow: "inset 0 0 0 1px var(--ink)",
                         }}
-                      >
-                        {initialFor(players[o]?.name, o)}
-                      </span>
+                      />
                     </div>
                   ) : null}
                 </div>
               );
             })}
 
-            {/* Dots — the fixed lattice everything hangs off. */}
+            {/* Dots — the fixed lattice everything hangs off. Black, square. */}
             {Array.from({ length: DB_DOTS * DB_DOTS }, (_, i) => {
               const r = Math.floor(i / DB_DOTS);
               const c = i % DB_DOTS;
@@ -249,8 +251,13 @@ export default function DotsBoard({
                 <span
                   key={`dot-${i}`}
                   aria-hidden
-                  className="pointer-events-none absolute size-[5px] -translate-x-1/2 -translate-y-1/2 rounded-full bg-[var(--line-bright)]"
-                  style={{ left: `${c * GAP}%`, top: `${r * GAP}%` }}
+                  className="pointer-events-none absolute -translate-x-1/2 -translate-y-1/2 bg-[var(--ink)]"
+                  style={{
+                    left: `${c * GAP}%`,
+                    top: `${r * GAP}%`,
+                    width: DOT_SIZE,
+                    aspectRatio: "1",
+                  }}
                 />
               );
             })}

@@ -8,8 +8,20 @@ import {
   startRematch,
   type Room,
 } from "@/lib/room";
-import { parseClientMessage, type RoomSnapshot, type ServerMessage } from "./protocol";
+import { recordGameResult } from "./history";
+import {
+  parseClientMessage,
+  type RoomSnapshot,
+  type ServerMessage,
+  type SignalEnvelope,
+} from "./protocol";
 import { getStore } from "./store";
+
+/**
+ * Who is driving this socket, resolved from the session cookie on the upgrade
+ * request. Absent for anonymous players, which is the common case.
+ */
+export type ConnectionContext = { userId: string | null };
 
 /**
  * Minimal socket surface so this logic runs unchanged on Vercel's
@@ -55,6 +67,7 @@ async function buildSnapshot(room: Room, seat: Seat): Promise<RoomSnapshot> {
     ],
     view: game.view(room.state, seat),
     isMyTurn: game.currentPlayer(room.state) === seat,
+    turnSeat: game.currentPlayer(room.state),
     result: game.result(room.state),
     status: game.statusFor ? (game.statusFor(room.state, seat) ?? null) : null,
     wins: room.wins,
@@ -68,13 +81,17 @@ async function buildSnapshot(room: Room, seat: Seat): Promise<RoomSnapshot> {
  * Drives one player's connection for its whole lifetime. All authority lives
  * here and in the game engines; the browser is treated as hostile.
  */
-export function handleConnection(socket: SocketLike): void {
+export function handleConnection(
+  socket: SocketLike,
+  context: ConnectionContext = { userId: null }
+): void {
   const store = getStore();
 
   let code: string | null = null;
   let playerId: string | null = null;
   let seat: Seat | null = null;
   let unsubscribe: (() => void) | null = null;
+  let unsubscribeSignal: (() => void) | null = null;
   let presenceTimer: ReturnType<typeof setInterval> | null = null;
   let closed = false;
   /** Guards against overlapping pushes racing each other onto the wire. */
@@ -99,11 +116,23 @@ export function handleConnection(socket: SocketLike): void {
           send({ t: "error", message: "That room no longer exists", fatal: true });
           return;
         }
+        if (!getGame(room.gameId)) {
+          // This instance doesn't know that game — an old build still serving
+          // sockets during a rollout, most likely. Say so: swallowing it leaves
+          // the client on "Connecting…" forever with no way to find out why.
+          send({
+            t: "error",
+            message: "This server doesn't know that game — try reloading",
+            fatal: true,
+          });
+          return;
+        }
         const snapshot = await buildSnapshot(room, seat);
         lastPresenceSignature = snapshot.presence.join(",");
         send({ t: "snapshot", room: snapshot });
       } catch (err) {
         console.error("[session] snapshot failed", err);
+        send({ t: "error", message: "Could not load this room" });
       }
     });
     return pushing;
@@ -121,7 +150,7 @@ export function handleConnection(socket: SocketLike): void {
 
     const name = cleanName(rawName);
     const seated = await store.mutate(normalized, (room) => {
-      const result = seatPlayer(room, id, name);
+      const result = seatPlayer(room, id, name, context.userId);
       if (!result.ok) return { ok: false, error: result.error };
       return { ok: true, room };
     });
@@ -146,6 +175,13 @@ export function handleConnection(socket: SocketLike): void {
     await store.touchPresence(code, playerId);
     unsubscribe = await store.subscribe(code, () => {
       void pushSnapshot();
+    });
+
+    // Signals are broadcast to the room, so drop the echo of our own.
+    unsubscribeSignal = await store.subscribeSignal(code, (envelope) => {
+      const { from, data } = (envelope ?? {}) as Partial<SignalEnvelope>;
+      if (from === undefined || from === seat) return;
+      send({ t: "signal", from, data });
     });
 
     // Tell the opponent we're here, then render our own view.
@@ -179,6 +215,13 @@ export function handleConnection(socket: SocketLike): void {
     }
     const mySeat = seat;
 
+    /**
+     * Set on every attempt of the mutate below. `mutate` may retry on a
+     * concurrent write, and only the last attempt is the one that commits — so
+     * after a successful mutate this holds the committed attempt's value.
+     */
+    let endedWith: { winner: Seat | null } | null = null;
+
     const outcome = await store.mutate(code, (room) => {
       const game = getGame(room.gameId) as GameDef | undefined;
       if (!game) return { ok: false, error: "Unknown game" };
@@ -191,9 +234,11 @@ export function handleConnection(socket: SocketLike): void {
 
       // Record the scoreboard exactly once, on the transition into "over".
       const after = game.result(applied.state);
+      endedWith = null;
       if (!wasOver && after.over) {
         next = recordResult(next, after.winner);
         next.rematchVotes = [];
+        endedWith = { winner: after.winner };
       }
       return { ok: true, room: next };
     });
@@ -206,6 +251,14 @@ export function handleConnection(socket: SocketLike): void {
     }
 
     await store.publish(code);
+
+    // Persist to account history last, and never in the move's critical path:
+    // the board is already updated and published by this point, so a slow or
+    // dead database costs a history row and nothing else.
+    const ended = endedWith as { winner: Seat | null } | null;
+    if (ended) {
+      void recordGameResult(outcome.room, ended.winner).catch(() => undefined);
+    }
   }
 
   async function handleRematch() {
@@ -237,6 +290,16 @@ export function handleConnection(socket: SocketLike): void {
     await store.publish(code);
   }
 
+  /**
+   * Relays an opaque payload to the other seat. The server never inspects it —
+   * it carries WebRTC offers, answers, and ICE candidates so two peers on
+   * different function instances can find each other and then talk directly.
+   */
+  async function handleSignal(data: unknown) {
+    if (!code || seat === null) return;
+    await store.publishSignal(code, { from: seat, data } satisfies SignalEnvelope);
+  }
+
   socket.onMessage((raw) => {
     const message = parseClientMessage(raw);
     if (!message) return;
@@ -252,6 +315,9 @@ export function handleConnection(socket: SocketLike): void {
             break;
           case "rematch":
             await handleRematch();
+            break;
+          case "signal":
+            await handleSignal(message.data);
             break;
           case "ping":
             if (code && playerId) await store.touchPresence(code, playerId);
@@ -270,6 +336,7 @@ export function handleConnection(socket: SocketLike): void {
     closed = true;
     if (presenceTimer) clearInterval(presenceTimer);
     unsubscribe?.();
+    unsubscribeSignal?.();
 
     // Let the opponent see us drop immediately rather than waiting for TTL.
     if (code && playerId) {

@@ -6,6 +6,14 @@ export type Seat = PlayerIndex;
 export type RoomPlayer = {
   id: string;
   name: string;
+  /**
+   * The signed-in account behind this seat, or null when playing anonymously.
+   *
+   * Always resolved server-side from the session cookie on the WebSocket
+   * upgrade — never taken from a client message, since a client can claim to be
+   * anyone. Only seats with a userId get a history row.
+   */
+  userId?: string | null;
 };
 
 export type Room = {
@@ -49,7 +57,7 @@ export function createRoom(code: string, gameId: GameId): Room {
     code,
     gameId,
     players: [null, null],
-    state: game.createInitial(0),
+    state: game.createInitial(0, 0),
     version: 0,
     createdAt: Date.now(),
     rematchVotes: [],
@@ -72,13 +80,19 @@ export function seatOf(room: Room, playerId: string): Seat | null {
 export function seatPlayer(
   room: Room,
   playerId: string,
-  name: string
+  name: string,
+  userId: string | null = null
 ): { ok: true; seat: Seat; changed: boolean } | { ok: false; error: string } {
   const existing = seatOf(room, playerId);
   if (existing !== null) {
     const player = room.players[existing]!;
-    if (player.name !== name && name) {
-      room.players[existing] = { ...player, name };
+    // A reconnect can carry a newer name, or an account the player signed into
+    // since they first sat down. Take both; never clear a userId we already
+    // have, so a mid-series sign-out doesn't orphan the games already played.
+    const nextName = name || player.name;
+    const nextUserId = userId ?? player.userId ?? null;
+    if (nextName !== player.name || nextUserId !== (player.userId ?? null)) {
+      room.players[existing] = { ...player, name: nextName, userId: nextUserId };
       return { ok: true, seat: existing, changed: true };
     }
     return { ok: true, seat: existing, changed: false };
@@ -86,7 +100,7 @@ export function seatPlayer(
 
   for (const seat of [0, 1] as Seat[]) {
     if (room.players[seat] === null) {
-      room.players[seat] = { id: playerId, name };
+      room.players[seat] = { id: playerId, name, userId };
       return { ok: true, seat, changed: true };
     }
   }
@@ -98,9 +112,13 @@ export function startRematch(room: Room): Room {
   const game = getGame(room.gameId);
   if (!game) throw new Error(`Unknown game: ${room.gameId}`);
   const nextFirst: Seat = room.firstSeat === 0 ? 1 : 0;
+  // Matches already finished in this room. Monotonic, so engines that need
+  // variety between rounds get a genuinely new value each time rather than
+  // flipping between two.
+  const gameIndex = room.wins[0] + room.wins[1] + room.draws;
   return {
     ...room,
-    state: game.createInitial(nextFirst),
+    state: game.createInitial(nextFirst, gameIndex),
     rematchVotes: [],
     firstSeat: nextFirst,
   };

@@ -41,6 +41,8 @@ class Player {
   snapshot: RoomSnapshot | null = null;
   errors: string[] = [];
   fatal: string | null = null;
+  /** Signals relayed from the other seat — how realtime games find each other. */
+  signals: { from: number; data: unknown }[] = [];
   private waiters: { predicate: () => boolean; resolve: () => void }[] = [];
 
   constructor(
@@ -66,6 +68,7 @@ class Player {
       ws.on("message", (raw) => {
         const msg = JSON.parse(String(raw)) as ServerMessage;
         if (msg.t === "snapshot") this.snapshot = msg.room;
+        else if (msg.t === "signal") this.signals.push({ from: msg.from, data: msg.data });
         else if (msg.t === "error") {
           if (msg.fatal) this.fatal = msg.message;
           else this.errors.push(msg.message);
@@ -443,6 +446,89 @@ async function testReconnectAndCapacity() {
   ghost.close();
 }
 
+type RealtimeRecordView = { over: boolean; winner: number | null; round: number; seed: number };
+
+/**
+ * Realtime games are played peer-to-peer, so the only things the server is
+ * responsible for are relaying the signalling that lets the peers meet, and
+ * recording who won. Both are tested here; the simulation itself is pure and
+ * runs in the browser.
+ */
+async function testRealtime() {
+  console.log("\n[1mRealtime (signalling + result reporting)[0m");
+  const { a, b } = await seatTwo("pong");
+
+  check("realtime games hand nobody the turn", a.snapshot?.turnSeat === null);
+  check("neither player is told it's their move", a.snapshot?.isMyTurn === false);
+  check("both peers get the same world seed", a.view<RealtimeRecordView>().seed === b.view<RealtimeRecordView>().seed);
+
+  // Signalling relay: reaches the other seat, and doesn't echo to the sender.
+  a.signals = [];
+  b.signals = [];
+  a.send({ t: "signal", data: { k: "offer", sdp: "test-offer" } });
+  await b.until("signal to arrive", () => b.signals.length > 0);
+  check("a signal reaches the other seat", b.signals.length === 1);
+  check(
+    "the relayed payload is untouched",
+    JSON.stringify(b.signals[0]?.data) === JSON.stringify({ k: "offer", sdp: "test-offer" })
+  );
+  check("the signal is stamped with the sender's seat", b.signals[0]?.from === 0);
+  check("the sender does not receive its own signal", a.signals.length === 0);
+
+  // And back the other way, so both directions of the handshake work.
+  a.signals = [];
+  b.send({ t: "signal", data: { k: "answer", sdp: "test-answer" } });
+  await a.until("answer to arrive", () => a.signals.length > 0);
+  check("signals relay in both directions", a.signals[0]?.from === 1);
+
+  // Only the host may report an outcome — the guest reporting would let the
+  // loser declare victory.
+  b.errors = [];
+  b.move({ type: "result", winner: 1 });
+  await b.until("guest rejection", () => b.errors.length > 0);
+  check(
+    "the guest cannot report a result",
+    b.errors[0] === "Only the host reports the result",
+    b.errors[0]
+  );
+  check("the match is still running", a.snapshot?.result.over === false);
+
+  // The host reports, and it lands on the shared scoreboard.
+  await moveAndSync(a, b, { type: "result", winner: 0 });
+  check("the host can report a result", a.snapshot?.result.over === true);
+  check(
+    "the reported winner is recorded",
+    a.snapshot?.result.over === true && a.snapshot.result.winner === 0
+  );
+  check("the scoreboard counts it", a.snapshot?.wins[0] === 1);
+  check("both players see the outcome", b.snapshot?.result.over === true);
+
+  // A second report must not be able to overwrite the first.
+  a.errors = [];
+  a.move({ type: "result", winner: 1 });
+  await a.until("double-report rejection", () => a.errors.length > 0);
+  check("a result cannot be reported twice", a.errors[0] === "Match is already over", a.errors[0]);
+
+  // Rematch: a fresh seed, so the next match isn't a replay of the last.
+  const seedBefore = a.view<RealtimeRecordView>().seed;
+  a.rematch();
+  b.rematch();
+  await Promise.all([
+    a.until("reset", () => a.snapshot?.result.over === false),
+    b.until("reset", () => b.snapshot?.result.over === false),
+  ]);
+  check("rematch clears the result", a.snapshot?.result.over === false);
+  check("rematch reseeds the world", a.view<RealtimeRecordView>().seed !== seedBefore);
+  check(
+    "both peers agree on the new seed",
+    a.view<RealtimeRecordView>().seed === b.view<RealtimeRecordView>().seed
+  );
+  check("the scoreboard survives", a.snapshot?.wins[0] === 1);
+
+  a.close();
+  b.close();
+}
+
 async function main() {
   console.log(`[1mDistance Games — two-player end-to-end[0m`);
   console.log(`http ${HTTP}  ws ${WS}`);
@@ -451,6 +537,7 @@ async function main() {
   await testDots();
   await testBattleship();
   await testReconnectAndCapacity();
+  await testRealtime();
 
   await sleep(200);
   console.log(

@@ -3,7 +3,10 @@
 import Link from "next/link";
 import { useMemo, useState, useSyncExternalStore } from "react";
 import { Button, Eyebrow, Panel, PlayerChip, StatusLine, Wire } from "@/components/ui";
+import { RealtimeSurface } from "@/components/RealtimeSurface";
 import { getBoard } from "@/games/boards";
+import { getRealtimeGame } from "@/games/realtime";
+import type { RealtimeRecord } from "@/games/realtime-server";
 import { otherSeat, type BoardProps } from "@/games/types";
 import { getPlayerId, getServerName, getStoredName, subscribeName, useRoom } from "@/lib/useRoom";
 
@@ -19,16 +22,14 @@ export function RoomClient({ code }: { code: string }) {
 
 function Shell({ code, children }: { code: string; children: React.ReactNode }) {
   return (
-    <main className="mx-auto w-full max-w-3xl px-4 pb-16 pt-6">
-      <div className="flex items-center justify-between gap-4">
-        <Link
-          href="/"
-          className="eyebrow transition-colors hover:text-[var(--paper)]"
-          style={{ fontWeight: 500 }}
-        >
+    <main className="mx-auto w-full max-w-3xl px-4 pb-16 pt-5">
+      <div className="flex items-center justify-between gap-4 border-b-2 border-[var(--ink)] pb-2.5">
+        <Link href="/" className="eyebrow text-[var(--ink)] hover:text-[var(--p1)]">
           ← Distance Games
         </Link>
-        <span className="tabular text-sm tracking-[0.2em] text-[var(--haze)]">{code}</span>
+        <span className="tabular bg-[var(--ink)] px-2 py-1 text-xs tracking-[0.22em] text-[var(--paper)]">
+          {code}
+        </span>
       </div>
       {children}
     </main>
@@ -36,7 +37,8 @@ function Shell({ code, children }: { code: string; children: React.ReactNode }) 
 }
 
 function ConnectedRoom({ code, name }: { code: string; name: string }) {
-  const { snapshot, connection, error, fatal, sendMove, requestRematch } = useRoom(code, name);
+  const { snapshot, connection, error, fatal, sendMove, requestRematch, sendSignal, onSignal } =
+    useRoom(code, name);
   const [copied, setCopied] = useState<"link" | "code" | null>(null);
 
   const shareUrl = useMemo(
@@ -57,14 +59,12 @@ function ConnectedRoom({ code, name }: { code: string; name: string }) {
   if (fatal) {
     return (
       <Shell code={code}>
-        <Panel className="mt-10 p-8 text-center">
-          <h1 className="text-2xl" style={{ fontFamily: "var(--font-display)", fontWeight: 700 }}>
-            {fatal}
-          </h1>
-          <p className="mx-auto mt-2 max-w-sm text-sm text-[var(--haze)]">
+        <Panel className="block-shadow mt-10 p-8 text-center">
+          <h1 className="display text-3xl">{fatal}</h1>
+          <p className="mx-auto mt-3 max-w-sm text-sm text-[var(--muted)]">
             Rooms hold two players. Start your own and send the link to whoever you want to play.
           </p>
-          <div className="mt-6">
+          <div className="mt-6 flex justify-center">
             <Link href="/">
               <Button>Start a new game</Button>
             </Link>
@@ -77,9 +77,9 @@ function ConnectedRoom({ code, name }: { code: string; name: string }) {
   if (!snapshot) {
     return (
       <Shell code={code}>
-        <p className="mt-16 text-center text-sm text-[var(--haze)]">
-          {connection === "reconnecting" ? "Reconnecting…" : "Connecting…"}
-        </p>
+        <div className="mt-20">
+          <StatusLine>{connection === "reconnecting" ? "Reconnecting…" : "Connecting…"}</StatusLine>
+        </div>
       </Shell>
     );
   }
@@ -90,6 +90,7 @@ function ConnectedRoom({ code, name }: { code: string; name: string }) {
   const opponentHere = snapshot.presence[theirSeat];
   const bothConnected = snapshot.presence[0] && snapshot.presence[1];
   const Board = getBoard(snapshot.gameId) as React.ComponentType<BoardProps<unknown>> | undefined;
+  const realtimeGame = getRealtimeGame(snapshot.gameId);
 
   const iVoted = snapshot.rematchVotes.includes(getPlayerId());
   const theyVoted = opponent ? snapshot.rematchVotes.includes(opponent.id) : false;
@@ -117,39 +118,41 @@ function ConnectedRoom({ code, name }: { code: string; name: string }) {
   } else if (snapshot.isMyTurn) {
     status = "Your move.";
     tone = "active";
-  } else {
+  } else if (snapshot.turnSeat !== null) {
     status = `${opponent.name}'s move.`;
+  } else {
+    // Nobody holds the turn and the game didn't explain why — realtime games
+    // have no turns at all, and their stage carries its own HUD. Say nothing
+    // rather than inventing a turn that doesn't exist.
+    status = "";
   }
+
+  const played = snapshot.wins[0] + snapshot.wins[1] + snapshot.draws;
 
   return (
     <Shell code={code}>
       <div className="mt-5">
-        <div className="flex items-center justify-between gap-2">
-          <h1
-            className="text-2xl leading-none"
-            style={{ fontFamily: "var(--font-display)", fontWeight: 700 }}
-          >
-            {snapshot.gameName}
-          </h1>
-          {snapshot.wins[0] + snapshot.wins[1] + snapshot.draws > 0 ? (
-            <span className="tabular text-sm text-[var(--haze)]">
-              <span style={{ color: "var(--p0)" }}>{snapshot.wins[0]}</span>
-              {" – "}
-              <span style={{ color: "var(--p1)" }}>{snapshot.wins[1]}</span>
-              {snapshot.draws > 0 ? ` · ${snapshot.draws} drawn` : ""}
+        <div className="flex items-end justify-between gap-3">
+          <h1 className="display text-3xl leading-none">{snapshot.gameName}</h1>
+          {played > 0 ? (
+            /* The series, as two blocks of colour. Seat order, never rank order. */
+            <span className="tabular flex items-center gap-2 text-sm leading-none">
+              <span className="bg-[var(--p0)] px-2 py-1 text-white">{snapshot.wins[0]}</span>
+              <span className="bg-[var(--p1)] px-2 py-1 text-white">{snapshot.wins[1]}</span>
+              {snapshot.draws > 0 ? <span className="eyebrow">{snapshot.draws} drawn</span> : null}
             </span>
           ) : null}
         </div>
 
-        {/* Two stations and the wire between them. */}
-        <div className="mt-4 flex items-stretch gap-1">
+        {/* Two stations and the rule between them. */}
+        <div className="mt-4 flex items-stretch">
           <div className="min-w-0 flex-1">
             <PlayerChip
               player={snapshot.players[0]}
               seat={0}
               connected={snapshot.presence[0]}
               isYou={mySeat === 0}
-              active={!snapshot.result.over && snapshot.isMyTurn === (mySeat === 0)}
+              active={!snapshot.result.over && snapshot.turnSeat === 0}
             />
           </div>
           <Wire live={bothConnected} />
@@ -159,20 +162,18 @@ function ConnectedRoom({ code, name }: { code: string; name: string }) {
               seat={1}
               connected={snapshot.presence[1]}
               isYou={mySeat === 1}
-              active={!snapshot.result.over && snapshot.isMyTurn === (mySeat === 1)}
+              active={!snapshot.result.over && snapshot.turnSeat === 1}
             />
           </div>
         </div>
       </div>
 
       {!opponent ? (
-        <Panel className="mt-5 p-5">
-          <Eyebrow>Send this to your opponent</Eyebrow>
-          <div className="mt-3 flex flex-wrap items-center gap-3">
-            <span
-              className="tabular text-3xl tracking-[0.28em]"
-              style={{ color: "var(--p1)", fontWeight: 600 }}
-            >
+        <Panel className="block-shadow mt-5 p-5">
+          <Eyebrow className="text-[var(--ink)]">Send this to your opponent</Eyebrow>
+          <div className="mt-3 flex flex-wrap items-center gap-4">
+            {/* The code is the one thing on this screen that must be read aloud. */}
+            <span className="tabular bg-[var(--accent)] px-3 py-1.5 text-3xl leading-none tracking-[0.24em]">
               {code}
             </span>
             <div className="flex gap-2">
@@ -184,25 +185,40 @@ function ConnectedRoom({ code, name }: { code: string; name: string }) {
               </Button>
             </div>
           </div>
-          <p className="mt-3 text-sm text-[var(--haze)]">
+          <p className="mt-4 text-sm text-[var(--muted)]">
             They can open the link anywhere in the world, or type the code on the home page.
             You&apos;ll both start as soon as they arrive.
           </p>
         </Panel>
       ) : null}
 
-      <div className="mt-5">
-        <StatusLine tone={tone}>{status}</StatusLine>
-      </div>
+      {status ? (
+        <div className="mt-5">
+          <StatusLine tone={tone}>{status}</StatusLine>
+        </div>
+      ) : null}
 
       {connection !== "open" ? (
-        <p className="mt-2 text-center text-xs" style={{ color: "var(--haze)" }}>
+        <p className="eyebrow mt-2 text-center">
           {connection === "reconnecting" ? "Reconnecting…" : "Connecting…"}
         </p>
       ) : null}
 
       <div className="mt-4">
-        {Board ? (
+        {realtimeGame ? (
+          // Played peer-to-peer: the server only ever learns who won.
+          <RealtimeSurface
+            game={realtimeGame}
+            record={snapshot.view as RealtimeRecord}
+            seat={mySeat}
+            players={snapshot.players}
+            presence={snapshot.presence}
+            result={snapshot.result}
+            sendMove={sendMove}
+            sendSignal={sendSignal}
+            onSignal={onSignal}
+          />
+        ) : Board ? (
           <Board
             view={snapshot.view}
             seat={mySeat}
@@ -214,27 +230,27 @@ function ConnectedRoom({ code, name }: { code: string; name: string }) {
             error={error}
           />
         ) : (
-          <Panel className="p-6 text-center text-sm text-[var(--haze)]">
+          <Panel className="p-6 text-center text-sm text-[var(--muted)]">
             No board is registered for “{snapshot.gameId}”.
           </Panel>
         )}
       </div>
 
       {error ? (
-        <p className="mt-3 text-center text-sm" style={{ color: "var(--bad)" }} role="alert">
-          {error}
-        </p>
+        <div className="mt-3" role="alert">
+          <StatusLine tone="error">{error}</StatusLine>
+        </div>
       ) : null}
 
       {snapshot.result.over ? (
-        <div className="mt-6 flex flex-col items-center gap-2">
+        <div className="mt-6 flex flex-col items-center gap-3">
           <Button onClick={requestRematch} disabled={iVoted}>
             {iVoted ? "Waiting for your opponent…" : "Play again"}
           </Button>
           {theyVoted && !iVoted ? (
-            <p className="text-sm" style={{ color: "var(--good)" }}>
+            <span className="bg-[var(--accent)] px-2.5 py-1 text-sm font-medium">
               {opponent?.name ?? "Your opponent"} wants a rematch.
-            </p>
+            </span>
           ) : null}
         </div>
       ) : null}
