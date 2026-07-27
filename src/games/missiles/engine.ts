@@ -211,6 +211,20 @@ function makeBattery(aimX: number): Battery {
   };
 }
 
+/* ---- bot ----------------------------------------------------------------- */
+
+/**
+ * Shells the bot will not spend on the enemy row. Both weapons draw on one
+ * magazine, so a battery that attacks with everything is a battery that watches
+ * the answering salvo land. Three is one interceptor plus the change to chain
+ * off it.
+ */
+const BOT_RESERVE = 3;
+/** Ticks of slack it wants between meeting a warhead and that warhead landing. */
+const BOT_INTERCEPT_MARGIN = 14;
+/** A threat this close to a point it has already fired at counts as answered. */
+const BOT_COVERED_R = BLAST_R_INTERCEPT * 0.8;
+
 /* ---- the game ------------------------------------------------------------ */
 
 export const missiles: RealtimeGameDef<MissilesWorld, MissilesInput> = {
@@ -428,6 +442,102 @@ export const missiles: RealtimeGameDef<MissilesWorld, MissilesInput> = {
       over,
       winner,
     };
+  },
+
+  /**
+   * Nothing here is flown, so the bot is entirely a spending decision: which
+   * warhead is worth an interceptor, and what is left over for their row.
+   *
+   * Defence comes first and is filtered hard. A warhead only earns a shell if
+   * it would actually raze a city still standing, if the interceptor can be at
+   * the meeting point before the warhead reaches its own, and if the bot hasn't
+   * already put a shell in front of it — that last one is what stops a tight
+   * salvo draining the magazine three times over.
+   *
+   * Attacks come out of what's above `BOT_RESERVE`, and go to the midpoint
+   * between two neighbouring cities when the row offers one, because a warhead
+   * is wide enough to take both. That is the whole of its cleverness.
+   *
+   * Launches are edge-triggered, and a launch sets a cooldown; pressing only
+   * while the silo is ready is therefore also how the button gets released.
+   */
+  bot(world, seat) {
+    const foe: Seat = seat === 0 ? 1 : 0;
+    const b = world.batteries[seat];
+    const hold: MissilesInput = { aimX: b.aimX, aimY: b.aimY, attack: false, intercept: false };
+    if (world.over || b.cooldown > 0 || b.ammo < INTERCEPT_COST) return hold;
+
+    const sx = SILO_X[seat];
+    const mine = world.cities[seat];
+
+    /* --- defence --------------------------------------------------------- */
+    let bestX = 0;
+    let bestY = 0;
+    let soonest = Infinity;
+    for (const m of world.missiles) {
+      if (m.owner !== foe || m.kind !== "attack") continue;
+
+      const speed = Math.sqrt(m.vx * m.vx + m.vy * m.vy) || 1;
+      const lands = Math.sqrt((m.tx - m.x) ** 2 + (m.ty - m.y) ** 2) / speed;
+      if (lands >= soonest) continue;
+      // A warhead falling on ground nobody lives on can be left alone.
+      if (!mine.some((c) => c.alive && blastHitsCity(m.tx, m.ty, BLAST_R_ATTACK, c.x))) continue;
+
+      // Where to meet it. Two passes of "guess the flight time, look where the
+      // warhead is by then" converges plenty when both fly straight lines.
+      let flight = Math.sqrt((m.x - sx) ** 2 + (m.y - SILO_Y) ** 2) / INTERCEPT_SPEED;
+      let px = m.x;
+      let py = m.y;
+      for (let i = 0; i < 2; i++) {
+        px = m.x + m.vx * flight;
+        py = m.y + m.vy * flight;
+        flight = Math.sqrt((px - sx) ** 2 + (py - SILO_Y) ** 2) / INTERCEPT_SPEED;
+      }
+      // Too late to be worth the shell.
+      if (flight + BOT_INTERCEPT_MARGIN / 60 > lands) continue;
+      // Already answered: a shell of its own is on the way to that same point.
+      const covered = world.missiles.some(
+        (o) =>
+          o.owner === seat &&
+          o.kind === "intercept" &&
+          (o.tx - px) ** 2 + (o.ty - py) ** 2 < BOT_COVERED_R ** 2
+      );
+      if (covered) continue;
+
+      soonest = lands;
+      bestX = px;
+      bestY = py;
+    }
+
+    if (soonest < Infinity) {
+      return { aimX: bestX, aimY: clamp(bestY, 6, GROUND_Y), attack: false, intercept: true };
+    }
+
+    /* --- attack ---------------------------------------------------------- */
+    if (b.ammo < ATTACK_COST + BOT_RESERVE) return hold;
+
+    const theirs = world.cities[foe];
+    const groundY = GROUND_Y - CITY_H / 2;
+    let aimX = -1;
+    for (let i = 0; i < theirs.length && aimX < 0; i++) {
+      if (!theirs[i].alive) continue;
+      for (let j = i + 1; j < theirs.length; j++) {
+        if (!theirs[j].alive) continue;
+        const mid = (theirs[i].x + theirs[j].x) / 2;
+        if (
+          blastHitsCity(mid, groundY, BLAST_R_ATTACK, theirs[i].x) &&
+          blastHitsCity(mid, groundY, BLAST_R_ATTACK, theirs[j].x)
+        ) {
+          aimX = mid;
+          break;
+        }
+      }
+    }
+    // No pair left within one blast: a lone survivor is worth the same warhead.
+    if (aimX < 0) aimX = theirs.find((c) => c.alive)?.x ?? -1;
+    if (aimX < 0) return hold;
+
+    return { aimX, aimY: groundY, attack: true, intercept: false };
   },
 
   result(world): GameResult {

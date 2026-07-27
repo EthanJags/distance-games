@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import type { GameDef, GameResult, PlayerIndex, Seat } from "@/games/types";
 
 /**
@@ -26,6 +26,8 @@ import type { GameDef, GameResult, PlayerIndex, Seat } from "@/games/types";
 
 export type LocalTurns = {
   state: unknown;
+  /** True while a bot holds the turn, so the board can say so. */
+  botThinking: boolean;
   /** Whose go it is — from the engine when it knows, else the manual holder. */
   seat: Seat;
   view: unknown;
@@ -46,7 +48,15 @@ function nextSeat(seat: Seat, playerCount: number): Seat {
   return (seat + 1) % playerCount;
 }
 
-export function useLocalTurns(game: GameDef, playerCount = 2): LocalTurns {
+/** Long enough that a bot's move reads as a move, short enough not to nag. */
+const BOT_THINK_MS = 600;
+
+export function useLocalTurns(
+  game: GameDef,
+  playerCount = 2,
+  /** Seats with nobody behind them. The engine's own `bot` plays these. */
+  botSeats: readonly Seat[] = []
+): LocalTurns {
   const [round, setRound] = useState(0);
   // First move alternates between games, exactly as a room does it.
   const firstPlayer = (round % playerCount) as PlayerIndex;
@@ -110,6 +120,36 @@ export function useLocalTurns(game: GameDef, playerCount = 2): LocalTurns {
     [game, seat, state, playerCount]
   );
 
+  /*
+    A bot moves on a timer rather than immediately. Instant play reads as the
+    board glitching rather than as an opponent taking a turn, and in a game
+    where the bot can keep the turn (Dots & Boxes closing a chain) a whole
+    sequence would land in one frame with nothing to watch.
+  */
+  const isBot = botSeats.includes(seat);
+
+  useEffect(() => {
+    if (!isBot || result.over || covered || !game.bot) return;
+    // `state` is read straight from the closure: this effect re-runs whenever it
+    // changes and clears the pending timer on the way out, so the value here is
+    // never the stale one a ref would have been guarding against.
+    const timer = setTimeout(() => {
+      const current = state;
+      const actor = game.currentPlayer(current) ?? seat;
+      const move = game.bot?.(current, actor);
+      if (move === null || move === undefined) return;
+      const outcome = game.applyMove(current, actor, move);
+      // A bot that plays an illegal move would otherwise stall the game
+      // silently; surface it rather than sitting there looking thoughtful.
+      if (!outcome.ok) {
+        setError(`${game.name} bot played an illegal move: ${outcome.error}`);
+        return;
+      }
+      setState(outcome.state);
+    }, BOT_THINK_MS);
+    return () => clearTimeout(timer);
+  }, [isBot, seat, state, result.over, covered, game]);
+
   const takeSeat = useCallback(() => setCovered(false), []);
 
   const passDevice = useCallback(() => {
@@ -130,6 +170,7 @@ export function useLocalTurns(game: GameDef, playerCount = 2): LocalTurns {
 
   return {
     state,
+    botThinking: isBot && !result.over && !covered,
     seat,
     view: game.view(state, seat),
     result,

@@ -69,6 +69,64 @@ function adjacentBoxes(type: "h" | "v", r: number, c: number): [number, number][
   return boxes;
 }
 
+/* ---- bot ---------------------------------------------------------------- */
+
+type Edge = { type: "h" | "v"; r: number; c: number; index: number };
+
+/** Every line on the board, precomputed. Candidates are this list, filtered. */
+const ALL_EDGES: readonly Edge[] = (() => {
+  const out: Edge[] = [];
+  for (let r = 0; r < DB_DOTS; r++) {
+    for (let c = 0; c < DB_BOXES; c++) out.push({ type: "h", r, c, index: r * DB_BOXES + c });
+  }
+  for (let r = 0; r < DB_BOXES; r++) {
+    for (let c = 0; c < DB_DOTS; c++) out.push({ type: "v", r, c, index: r * DB_DOTS + c });
+  }
+  return out;
+})();
+
+/** How many of a box's four sides are drawn. Three means it's one line from falling. */
+function sidesDrawn(h: (PlayerIndex | null)[], v: (PlayerIndex | null)[], br: number, bc: number): number {
+  const e = boxEdges(br, bc);
+  let n = 0;
+  if (h[e.top.index] !== null) n++;
+  if (h[e.bottom.index] !== null) n++;
+  if (v[e.left.index] !== null) n++;
+  if (v[e.right.index] !== null) n++;
+  return n;
+}
+
+/**
+ * How many boxes a greedy opponent takes if we play `edge` and then stop.
+ *
+ * Closing keeps the turn, so a single gift is never a single box — it's the
+ * whole chain behind it. Playing out the capture is how the bot tells a
+ * two-box mistake from a nine-box one when every move is a mistake.
+ */
+function boxesConceded(state: DotsState, edge: Edge): number {
+  const h = state.h.slice();
+  const v = state.v.slice();
+  (edge.type === "h" ? h : v)[edge.index] = 0;
+
+  let taken = 0;
+  for (;;) {
+    let closed = false;
+    for (let br = 0; br < DB_BOXES; br++) {
+      for (let bc = 0; bc < DB_BOXES; bc++) {
+        if (sidesDrawn(h, v, br, bc) !== 3) continue;
+        const e = boxEdges(br, bc);
+        if (h[e.top.index] === null) h[e.top.index] = 0;
+        else if (h[e.bottom.index] === null) h[e.bottom.index] = 0;
+        else if (v[e.left.index] === null) v[e.left.index] = 0;
+        else v[e.right.index] = 0;
+        taken++;
+        closed = true;
+      }
+    }
+    if (!closed) return taken;
+  }
+}
+
 export const dotsAndBoxes: GameDef<DotsState, DotsMove, DotsState> = {
   id: "dots",
   name: "Dots & Boxes",
@@ -145,6 +203,68 @@ export const dotsAndBoxes: GameDef<DotsState, DotsMove, DotsState> = {
         edgesDrawn: state.edgesDrawn + 1,
       },
     };
+  },
+
+  /**
+   * Three rules, in order: take a box, else play a line that gives nothing
+   * away, else give away the least.
+   *
+   * That's most of the game. The one it doesn't play is the double-cross —
+   * declining the last two boxes of a chain to keep the move — which is the
+   * skill that beats it, and the reason it's left out.
+   *
+   * `seat` is unread: the shell only calls this for the side to move, and this
+   * game hides nothing, so the turn holder is all the bot needs to know.
+   */
+  bot(state) {
+    if (state.edgesDrawn === DB_TOTAL_EDGES) return null;
+
+    const open = ALL_EDGES.filter((e) => (e.type === "h" ? state.h : state.v)[e.index] === null);
+    if (open.length === 0) return null;
+
+    /*
+      Scan from a rotating start so ties don't always fall to the top-left
+      line. Derived from the state rather than random, so a position always
+      plays the same way — but the board fills evenly instead of like a
+      scanline, which is what makes it read as an opponent.
+    */
+    const offset = state.edgesDrawn * 7;
+    const rotated = open.map((_, i) => open[(i + offset) % open.length]);
+
+    let bestSafe: Edge | null = null;
+    let bestSafeSides = Infinity;
+    let bestGift: Edge | null = null;
+    let bestGiftCost = Infinity;
+
+    for (const edge of rotated) {
+      const boxes = adjacentBoxes(edge.type, edge.r, edge.c);
+      let sides = 0;
+      let closes = false;
+      for (const [br, bc] of boxes) {
+        const n = sidesDrawn(state.h, state.v, br, bc);
+        if (n === 3) closes = true;
+        sides = Math.max(sides, n);
+      }
+      // A box one line short: take it, and keep the turn to take the next.
+      if (closes) return { type: edge.type, r: edge.r, c: edge.c };
+
+      if (sides === 2) {
+        // Drawing a third side hands the box over. Only if nothing else is left.
+        const cost = boxesConceded(state, edge);
+        if (cost < bestGiftCost) {
+          bestGiftCost = cost;
+          bestGift = edge;
+        }
+      } else if (sides < bestSafeSides) {
+        // Safe, and the emptier its neighbours the longer it stays safe.
+        bestSafeSides = sides;
+        bestSafe = edge;
+      }
+    }
+
+    const pick = bestSafe ?? bestGift;
+    if (!pick) return null;
+    return { type: pick.type, r: pick.r, c: pick.c };
   },
 
   result(state): GameResult {

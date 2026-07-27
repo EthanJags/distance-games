@@ -103,6 +103,129 @@ export function randomFleet(): Placement[] {
   return placements;
 }
 
+/* ------------------------------------------------------------------ *
+ * The solo opponent
+ *
+ * Everything below reads a `BattleshipView` and nothing else. `bot` projects
+ * the state through `view` on its first line and never touches the raw state
+ * again, so the opponent's un-sunk ships are unreachable to it by construction
+ * rather than by discipline — the same projection the network would send.
+ * ------------------------------------------------------------------ */
+
+const DIRS = [
+  { dr: 0, dc: 1 },
+  { dr: 0, dc: -1 },
+  { dr: 1, dc: 0 },
+  { dr: -1, dc: 0 },
+] as const;
+
+/** Neighbour of `idx`, or null off the edge. Row-aware, so ±1 can't wrap. */
+function stepCell(idx: number, dr: number, dc: number): number | null {
+  const r = Math.floor(idx / BS_SIZE) + dr;
+  const c = (idx % BS_SIZE) + dc;
+  if (r < 0 || r >= BS_SIZE || c < 0 || c >= BS_SIZE) return null;
+  return r * BS_SIZE + c;
+}
+
+/** FNV-ish mix. Used to seed choices from data, never from `Math.random()`. */
+function mix(seed: number, value: number): number {
+  return Math.imul(seed ^ (value + 0x9e3779b9), 16777619) >>> 0;
+}
+
+function mulberry32(seed: number): () => number {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+/**
+ * Layout variety has to come from somewhere and the state at setup time is the
+ * same every game — empty boards, no shots, nothing to hash. A module counter
+ * is the one source left that is still reproducible from a cold start, which
+ * `Math.random()` is not.
+ */
+let layoutSeed = 0x5eed;
+
+/** Rows of ships down the left edge. Only reached if the search somehow fails. */
+const FALLBACK_FLEET: Placement[] = BS_FLEET.map((_, i) => ({ r: i * 2, c: 0, dir: "h" as const }));
+
+/**
+ * A fleet that avoids touching itself. Ships packed against each other die
+ * together — the shots that sink one are already probing the next — so spread
+ * placements are picked first and overlapping-adjacency is only accepted when
+ * nothing else fits.
+ */
+function botFleet(rng: () => number): Placement[] {
+  const used = new Set<number>();
+  const crowded = new Set<number>();
+  const out: Placement[] = [];
+
+  for (const spec of BS_FLEET) {
+    const spaced: Placement[] = [];
+    const any: Placement[] = [];
+    for (const dir of ["h", "v"] as const) {
+      for (let r = 0; r < BS_SIZE; r++) {
+        for (let c = 0; c < BS_SIZE; c++) {
+          const cells = cellsFor({ r, c, dir }, spec.size);
+          if (cells.length === 0 || cells.some((x) => used.has(x))) continue;
+          any.push({ r, c, dir });
+          if (!cells.some((x) => crowded.has(x))) spaced.push({ r, c, dir });
+        }
+      }
+    }
+    const pool = spaced.length > 0 ? spaced : any;
+    if (pool.length === 0) return FALLBACK_FLEET;
+    const pick = pool[Math.floor(rng() * pool.length)];
+    out.push(pick);
+    for (const cell of cellsFor(pick, spec.size)) {
+      used.add(cell);
+      crowded.add(cell);
+      for (const d of DIRS) {
+        const n = stepCell(cell, d.dr, d.dc);
+        if (n !== null) crowded.add(n);
+      }
+    }
+  }
+  return out;
+}
+
+/** Enemy ship sizes still afloat, taken from what sinking has revealed. */
+function afloatSizes(sunk: readonly Ship[]): number[] {
+  const sizes: number[] = BS_FLEET.map((s) => s.size);
+  for (const ship of sunk) {
+    const i = sizes.indexOf(ship.size);
+    if (i >= 0) sizes.splice(i, 1);
+  }
+  return sizes;
+}
+
+/**
+ * How many ways the ships still afloat could cover each cell, given the misses
+ * and wrecks already on the board. This is what makes the hunt a search rather
+ * than a sweep: edges and cramped water score low, open middle water scores
+ * high, and a cell no remaining ship can reach scores zero and is never fired
+ * at.
+ */
+function density(fired: Set<number>, blocked: Set<number>, sizes: readonly number[]): number[] {
+  const map = new Array<number>(BS_SIZE * BS_SIZE).fill(0);
+  for (const size of sizes) {
+    for (const dir of ["h", "v"] as const) {
+      for (let r = 0; r < BS_SIZE; r++) {
+        for (let c = 0; c < BS_SIZE; c++) {
+          const cells = cellsFor({ r, c, dir }, size);
+          if (cells.length === 0 || cells.some((x) => blocked.has(x))) continue;
+          for (const cell of cells) if (!fired.has(cell)) map[cell] += 1;
+        }
+      }
+    }
+  }
+  return map;
+}
+
 function sunkShips(fleet: Ship[], incoming: Set<number>): Ship[] {
   return fleet.filter((s) => s.cells.every((c) => incoming.has(c)));
 }
@@ -194,6 +317,105 @@ export const battleship: GameDef<BattleshipState, BattleshipMove, BattleshipView
     }
 
     return { ok: false, error: "Unknown move" };
+  },
+
+  /**
+   * Hunt and target, on what this seat is allowed to know.
+   *
+   * The first line is the whole honesty argument: the state is projected
+   * through `view` and the raw state is never read again, so the opponent's
+   * un-sunk ships are not in scope. Every decision below comes from this seat's
+   * own shots, their hit/miss results, and the wrecks sinking has revealed.
+   *
+   * Setup is simultaneous, so the bot answers a `place` here and returns null
+   * once its fleet is in — the shell is still sitting on the placing phase
+   * waiting for the human, and a second fleet would be rejected.
+   */
+  bot(state, seat): BattleshipMove | null {
+    const v = battleship.view(state, seat);
+
+    if (v.phase === "placing") {
+      if (v.submitted[seat]) return null;
+      layoutSeed = mix(layoutSeed, seat + 1);
+      return { type: "place", placements: botFleet(mulberry32(layoutSeed)) };
+    }
+    if (v.phase !== "firing" || v.turn !== seat) return null;
+
+    const fired = new Set(v.outgoing.map((s) => s.idx));
+    const wrecks = new Set(v.enemySunk.flatMap((s) => s.cells));
+    // Hits not accounted for by a sunk ship: something is still floating there.
+    const live = v.outgoing.filter((s) => s.hit && !wrecks.has(s.idx)).map((s) => s.idx);
+    const liveSet = new Set(live);
+    const blocked = new Set<number>(wrecks);
+    for (const s of v.outgoing) if (!s.hit) blocked.add(s.idx);
+
+    const sizes = afloatSizes(v.enemySunk);
+    const map = density(fired, blocked, sizes);
+    const longest = sizes.length > 0 ? Math.max(...sizes) : 0;
+
+    /*
+      Ties need a tie-break, and it has to be stable for a whole game or the bot
+      would wander. Its own fleet is the only per-game constant this seat owns
+      outright — hashing that gives variety between games without reaching for
+      anything it shouldn't see.
+    */
+    let seed = mix(0x9e37, seat);
+    for (const ship of v.myFleet ?? []) for (const cell of ship.cells) seed = mix(seed, cell);
+    const jitter = (cell: number) => (mix(seed, cell) / 4294967296) * 0.5;
+
+    // Target: work outward from live hits.
+    let target = -1;
+    let targetScore = -Infinity;
+    for (const hit of live) {
+      for (const d of DIRS) {
+        const next = stepCell(hit, d.dr, d.dc);
+        // Zero density means no surviving ship can even reach the cell.
+        if (next === null || fired.has(next) || map[next] === 0) continue;
+        // Length of the hit run leading into this cell, from the far side.
+        let run = 1;
+        for (let p = stepCell(hit, -d.dr, -d.dc); p !== null && liveSet.has(p); ) {
+          run++;
+          p = stepCell(p, -d.dr, -d.dc);
+        }
+        // Two hits in a line are a ship's axis: follow it before probing sideways.
+        let score = run >= 2 ? 1000 * run : 100;
+        // Unless nothing left afloat is long enough to be that ship.
+        if (run + 1 > longest) score -= 900;
+        score += map[next] + jitter(next);
+        if (score > targetScore) {
+          targetScore = score;
+          target = next;
+        }
+      }
+    }
+    if (target >= 0) return { type: "fire", idx: target };
+
+    /*
+      Hunt: the smallest ship afloat spans `stride` cells, so it must cross a
+      diagonal lattice of that spacing and the cells off the lattice are wasted
+      shots. Ranked, not filtered, so the search still has somewhere to go once
+      the lattice is spent.
+    */
+    const stride = sizes.length > 0 ? Math.min(...sizes) : 2;
+    const offset = seed % stride;
+    let shot = -1;
+    let shotScore = -Infinity;
+    for (let cell = 0; cell < BS_SIZE * BS_SIZE; cell++) {
+      if (fired.has(cell) || map[cell] === 0) continue;
+      const diagonal = ((cell / BS_SIZE) | 0) + (cell % BS_SIZE);
+      const score = map[cell] + (diagonal % stride === offset ? 10000 : 0) + jitter(cell);
+      if (score > shotScore) {
+        shotScore = score;
+        shot = cell;
+      }
+    }
+    if (shot >= 0) return { type: "fire", idx: shot };
+
+    // No plausible water left. Legality outranks strategy: take any dry cell.
+    for (let cell = 0; cell < BS_SIZE * BS_SIZE; cell++) {
+      if (!fired.has(cell)) return { type: "fire", idx: cell };
+    }
+    return null;
   },
 
   result(state): GameResult {

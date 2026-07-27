@@ -29,7 +29,9 @@ export type LocalMatch<W, I> = {
 export function useLocalMatch<W, I>(
   game: RealtimeGameDef<W, I>,
   seed: number,
-  playerCount = 2
+  playerCount = 2,
+  /** Seats with nobody behind them. The engine's own `bot` drives these. */
+  botSeats: readonly Seat[] = []
 ): LocalMatch<W, I> {
   const [round, setRound] = useState(0);
   const [result, setResult] = useState<GameResult>({ over: false });
@@ -62,9 +64,14 @@ export function useLocalMatch<W, I>(
     worldRef.current = fresh.createWorld(roundSeed, playerCount);
     inputsRef.current = Array.from({ length: playerCount }, () => fresh.emptyInput());
 
+    // Frozen for the life of the loop: a bot seat becoming human mid-match is
+    // not a thing, and reading it through a dep would restart the simulation.
+    const bots = [...botSeats];
+
     let frame = 0;
     let last = performance.now();
     let accumulator = 0;
+    let simTick = 0;
     // Latched locally as well as in state: React state lands a frame later, and
     // the loop must stop stepping a finished world on the very next tick.
     let finished = false;
@@ -80,9 +87,17 @@ export function useLocalMatch<W, I>(
       accumulator += elapsed;
       let steps = 0;
       while (accumulator >= def.dt && steps < 8) {
+        // Bots decide per tick, not per frame, so a slow device does not make
+        // them think less often than the world moves.
+        if (def.bot) {
+          for (const seat of bots) {
+            inputsRef.current[seat] = def.bot(worldRef.current, seat, simTick);
+          }
+        }
         worldRef.current = def.step(worldRef.current, inputsRef.current, def.dt);
         accumulator -= def.dt;
         steps++;
+        simTick++;
       }
       // Badly behind (backgrounded tab, slow device): drop the debt rather
       // than spiral trying to catch up.
@@ -97,7 +112,7 @@ export function useLocalMatch<W, I>(
 
     frame = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(frame);
-  }, [roundSeed, playerCount]);
+  }, [roundSeed, playerCount, botSeats]);
 
   const playAgain = useCallback(() => {
     setRound((r) => r + 1);

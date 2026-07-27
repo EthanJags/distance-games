@@ -364,6 +364,19 @@ function seatName(seat: Seat): string {
   return word[0].toUpperCase() + word.slice(1);
 }
 
+/* ---- bot ----------------------------------------------------------------- */
+
+/**
+ * Free cells the space check counts before it stops caring. A snake needs
+ * somewhere to put its own length; past that, roomy and enormous lead to the
+ * same move, and a royale runs three of these inside one animation frame.
+ */
+const BOT_FLOOD_CAP = 64;
+/** Slack over its own length before the bot calls a route a pocket. */
+const BOT_ROOM_SLACK = 3;
+/** Added to a pellet another head would reach first — a race you lose is a wasted trip. */
+const BOT_RACE_PENALTY = 12;
+
 /* ---- the game ------------------------------------------------------------ */
 
 export const snake: RealtimeGameDef<SnakeWorld, SnakeInput> = {
@@ -538,6 +551,136 @@ export const snake: RealtimeGameDef<SnakeWorld, SnakeInput> = {
       return endRound(next, leaders.length === 1 ? leaders[0] : null);
     }
     return next;
+  },
+
+  /**
+   * A pellet-seeker that checks it can still get out again.
+   *
+   * Chasing the nearest pellet is most of a decent snake, and it is also how
+   * one dies: it follows the food into a pocket its own body has closed behind
+   * it. So every candidate move is costed by a flood fill of the free space it
+   * leads into, and a move with less room than the snake is long is refused
+   * while any other move has room.
+   *
+   * The fill is bounded, which is both the budget and the flaw — past
+   * `BOT_FLOOD_CAP` cells it cannot tell an open board from a large region that
+   * is already closed, so a long enough trap still works on it.
+   *
+   * It thinks only on the tick a grid step lands. On the four to six ticks in
+   * between, `enqueue` drops the answer anyway for matching the direction the
+   * snake is already going, so there is nothing there to pay for.
+   */
+  bot(world, seat) {
+    const idle: SnakeInput = { dir: null, round: world.round };
+    const me = world.snakes[seat];
+    if (world.over || world.intermission > 0 || !me.alive || world.stepIn > 1) return idle;
+
+    const head = me.body[0];
+
+    // Cells that are still body *after* this step, scored exactly as the step
+    // scores them: a tail moving on frees its cell, a wreck never does.
+    const blocked = new Set<number>();
+    for (const s of world.snakes) {
+      const upto = !s.alive || s.grow > 0 ? s.body.length : s.body.length - 1;
+      for (let i = 0; i < upto; i++) blocked.add(key(s.body[i].x, s.body[i].y));
+    }
+    // Every cell another live head could take this step. A head-on scores
+    // nobody, so conceding these costs nothing while anything else is open.
+    const contested = new Set<number>();
+    for (let i = 0; i < world.snakes.length; i++) {
+      const other = world.snakes[i];
+      if (i === seat || !other.alive) continue;
+      for (let d = 0; d < 4; d++) {
+        if (d === opposite(other.dir)) continue;
+        const c = { x: other.body[0].x + DIRS[d].x, y: other.body[0].y + DIRS[d].y };
+        if (inBounds(c)) contested.add(key(c.x, c.y));
+      }
+    }
+
+    /** Free cells reachable from one cell, counted no further than `cap`. */
+    const room = (sx: number, sy: number, cap: number): number => {
+      const seen = new Uint8Array(COLS * ROWS);
+      const queue = [key(sx, sy)];
+      seen[queue[0]] = 1;
+      let found = 0;
+      for (let qi = 0; qi < queue.length && found < cap; qi++) {
+        const c = queue[qi];
+        found += 1;
+        const cx = c % COLS;
+        const cy = (c - cx) / COLS;
+        for (const step of DIRS) {
+          const nx = cx + step.x;
+          const ny = cy + step.y;
+          if (nx < 0 || ny < 0 || nx >= COLS || ny >= ROWS) continue;
+          const nk = key(nx, ny);
+          if (seen[nk] === 1 || blocked.has(nk)) continue;
+          seen[nk] = 1;
+          queue.push(nk);
+        }
+      }
+      return found;
+    };
+
+    const passable = (d: Dir, avoidHead: boolean): boolean => {
+      const nx = head.x + DIRS[d].x;
+      const ny = head.y + DIRS[d].y;
+      if (nx < 0 || ny < 0 || nx >= COLS || ny >= ROWS) return false;
+      if (blocked.has(key(nx, ny))) return false;
+      return !(avoidHead && contested.has(key(nx, ny)));
+    };
+
+    // The pellet it would get to first. Losing the race is worth a detour, not
+    // a commitment, so the loss is priced rather than forbidden.
+    let target: Cell = head;
+    let best = Infinity;
+    for (const pellet of world.pellets) {
+      const mineDist = Math.abs(pellet.x - head.x) + Math.abs(pellet.y - head.y);
+      let theirs = Infinity;
+      for (let i = 0; i < world.snakes.length; i++) {
+        const other = world.snakes[i];
+        if (i === seat || !other.alive) continue;
+        const d = Math.abs(pellet.x - other.body[0].x) + Math.abs(pellet.y - other.body[0].y);
+        if (d < theirs) theirs = d;
+      }
+      const cost = mineDist + (mineDist > theirs ? BOT_RACE_PENALTY : 0);
+      if (cost < best) {
+        best = cost;
+        target = pellet;
+      }
+    }
+
+    // Toward the pellet on its longer axis first, then anything at all that
+    // keeps the snake alive, preferring to hold its line.
+    const dx = target.x - head.x;
+    const dy = target.y - head.y;
+    const wishes: Dir[] = [];
+    if (Math.abs(dx) >= Math.abs(dy)) {
+      if (dx !== 0) wishes.push(dx > 0 ? 0 : 2);
+      if (dy !== 0) wishes.push(dy > 0 ? 1 : 3);
+    } else {
+      if (dy !== 0) wishes.push(dy > 0 ? 1 : 3);
+      if (dx !== 0) wishes.push(dx > 0 ? 0 : 2);
+    }
+    for (const d of [me.dir, 0, 1, 2, 3] as Dir[]) if (!wishes.includes(d)) wishes.push(d);
+
+    const need = Math.min(BOT_FLOOD_CAP, me.body.length + me.grow + BOT_ROOM_SLACK);
+    for (const avoidHead of [true, false]) {
+      let widest: Dir | null = null;
+      let widestRoom = -1;
+      for (const d of wishes) {
+        if (d === opposite(me.dir) || !passable(d, avoidHead)) continue;
+        const space = room(head.x + DIRS[d].x, head.y + DIRS[d].y, need);
+        // First wish with somewhere to go wins; otherwise take the biggest
+        // pocket on offer, because dying later is strictly better than now.
+        if (space >= need) return { dir: d, round: world.round };
+        if (space > widestRoom) {
+          widestRoom = space;
+          widest = d;
+        }
+      }
+      if (widest !== null) return { dir: widest, round: world.round };
+    }
+    return idle;
   },
 
   result(world): GameResult {

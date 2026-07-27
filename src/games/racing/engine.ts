@@ -440,6 +440,55 @@ export function countdownTicks(world: RacingWorld): number {
 }
 
 /* ------------------------------------------------------------------ *
+ * The autopilot
+ * ------------------------------------------------------------------ */
+
+/**
+ * Ticks between reads of the road. In between, the bot steers off where the car
+ * *was*, so it turns in late and drifts the exit wide. This is the whole reason
+ * it is raceable: a driver that re-solves the line sixty times a second holds a
+ * metronomic optimum, and an opponent that never makes a mistake is not an
+ * opponent. The pong returner carries the same flaw for the same reason.
+ */
+const BOT_REACT = 5;
+/** Look-ahead along the centreline: points at a standstill, plus per px/s. */
+const BOT_LOOK = 5;
+const BOT_LOOK_GAIN = 0.03;
+/** Length of each leg used to measure the bend ahead, in path points. */
+const BOT_ARC = 6;
+/** Speed given up per radian of bend ahead. It lifts early, not optimally. */
+const BOT_LIFT = 150;
+/** Slowest it will ask for. Below this it is crawling, not cornering. */
+const BOT_MIN_SPEED = 96;
+/** How far inside the centreline it clips an apex. Well within the tarmac. */
+const BOT_APEX = 22;
+/** Lateral wander, px. Nothing about the line should repeat exactly. */
+const BOT_WANDER = 8;
+const BOT_STEER_GAIN = 2.3;
+/** Range at which it notices a car it is about to run into the back of. */
+const BOT_TRAFFIC = 62;
+
+/**
+ * Nearest centreline point. A full sweep of the 120-point path rather than a
+ * local search: it costs a fraction of a microsecond and it cannot get lost
+ * after a shunt spins the car round.
+ */
+function nearestPathIndex(x: number, y: number): number {
+  let best = 0;
+  let bestD = Infinity;
+  for (let i = 0; i < PATH_N; i++) {
+    const dx = TRACK_PATH[i].x - x;
+    const dy = TRACK_PATH[i].y - y;
+    const d = dx * dx + dy * dy;
+    if (d < bestD) {
+      bestD = d;
+      best = i;
+    }
+  }
+  return best;
+}
+
+/* ------------------------------------------------------------------ *
  * The game
  * ------------------------------------------------------------------ */
 
@@ -516,6 +565,101 @@ export const racing: RealtimeGameDef<RacingWorld, RacingInput> = {
     const a = crossGate(moved[0], world.cars[0].x, world.cars[0].y, tick);
     const b = crossGate(moved[1], world.cars[1].x, world.cars[1].y, tick);
     return { tick, cars: [a, b] };
+  },
+
+  /**
+   * A driver, not a lap-time solver.
+   *
+   * It reads the road a few points ahead, asks for a speed the bend can take,
+   * and leans on the apex — the shape of a competent lap. What keeps it human
+   * is that its picture of the car is up to `BOT_REACT` ticks stale, so it turns
+   * in fractionally late and lets the exit run wide; and that it lifts on the
+   * way out while the wheel is still crossed up, the way someone who is not
+   * quite sure of the corner does. A good human beats it by carrying more speed
+   * out of the two fast sweeps.
+   */
+  bot(world, seat, tick) {
+    const car = world.cars[seat];
+    // The lights hold everyone; `step` forces IDLE anyway, so this is free.
+    if (!car || world.tick < COUNTDOWN_TICKS || car.finishTick >= 0) return IDLE;
+
+    const speed = Math.sqrt(car.vx * car.vx + car.vy * car.vy);
+    // Sense the car where it was at the last read, not where it is now.
+    const stale = (tick % BOT_REACT) / 60;
+    const near = nearestPathIndex(car.x - car.vx * stale, car.y - car.vy * stale);
+
+    // Look further up the road the faster it is going, and measure the bend
+    // over two legs from there: that is the corner it has to be ready for.
+    const look = BOT_LOOK + Math.floor(speed * BOT_LOOK_GAIN);
+    const p = TRACK_PATH[(near + look) % PATH_N];
+    const q = TRACK_PATH[(near + look + BOT_ARC) % PATH_N];
+    const r = TRACK_PATH[(near + look + 2 * BOT_ARC) % PATH_N];
+    const bend = wrapAngle(Math.atan2(r.y - q.y, r.x - q.x) - Math.atan2(q.y - p.y, q.x - p.x));
+
+    let aimX: number;
+    let aimY: number;
+    let target: number;
+    if (!car.onTrack) {
+      // On the grass nothing else matters: get back on the tarmac. The surface
+      // is slow enough that it needs no speed limit of its own.
+      const home = TRACK_PATH[(near + 3) % PATH_N];
+      aimX = home.x;
+      aimY = home.y;
+      target = MAX_SPEED;
+    } else {
+      // Offset across the road: into the corner for the apex, plus a slow
+      // triangle wave so no two laps trace the same line, phased by seat so
+      // two autopilots don't drive as one car.
+      const tx = q.x - p.x;
+      const ty = q.y - p.y;
+      const tlen = Math.sqrt(tx * tx + ty * ty) || 1;
+      const wander = Math.abs((((tick + seat * 97) % 150) / 75) - 1) * 2 - 1;
+      let off = clamp(bend * 3, -1, 1) * BOT_APEX + wander * BOT_WANDER;
+
+      // Traffic: shuffle the aim away from a car sitting right in front rather
+      // than driving into the back of it. Both are then off their own line,
+      // which is what makes a pass happen at all.
+      for (let i = 0; i < world.cars.length; i++) {
+        if (i === seat) continue;
+        const them = world.cars[i];
+        const gx = them.x - car.x;
+        const gy = them.y - car.y;
+        const gap = Math.sqrt(gx * gx + gy * gy);
+        if (gap > BOT_TRAFFIC) continue;
+        if (gx * Math.cos(car.heading) + gy * Math.sin(car.heading) < gap * 0.5) continue;
+        const side = gx * -ty + gy * tx < 0 ? 1 : -1;
+        off += side * TRACK_HALF_W * 0.7;
+      }
+
+      off = clamp(off, -TRACK_HALF_W * 0.8, TRACK_HALF_W * 0.8);
+      aimX = p.x + (-ty / tlen) * off;
+      aimY = p.y + (tx / tlen) * off;
+      target = clamp(MAX_SPEED - BOT_LIFT * Math.abs(bend), BOT_MIN_SPEED, MAX_SPEED);
+    }
+
+    const delta = wrapAngle(Math.atan2(aimY - car.y, aimX - car.x) - car.heading);
+    const steer = clamp(delta * BOT_STEER_GAIN, -1, 1);
+
+    // Facing the wrong way with nothing on the clock: back out. Reversing
+    // flips the steering sense, so the input flips with it.
+    if (speed < 18 && Math.abs(delta) > 1.5) {
+      return { throttle: -1, steer: -steer, brake: false };
+    }
+
+    let throttle = 1;
+    let brake = false;
+    if (speed > target * 1.15) {
+      throttle = -1;
+      // The handbrake is for the one hairpin it has arrived at hopelessly quick.
+      brake = speed > target * 1.45 && Math.abs(delta) > 0.7;
+    } else if (speed > target) {
+      throttle = 0.25;
+    } else if (Math.abs(steer) > 0.6) {
+      // Feeding the power back in with the wheel still crossed up: this is the
+      // untidy exit, and it is deliberate.
+      throttle = 0.6;
+    }
+    return { throttle, steer, brake };
   },
 
   result(world): GameResult {

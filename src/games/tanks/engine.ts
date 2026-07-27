@@ -548,6 +548,84 @@ function ricochet(b: Shell, px: number, py: number, solids: Rect[]): boolean {
   return false;
 }
 
+/* ------------------------------------ bot ----------------------------------- */
+
+/** Inside this the bot backs off; outside `BOT_FAR` it closes. Between, it circles. */
+const BOT_NEAR = 165;
+const BOT_FAR = 290;
+/** How well the gun has to be laid before it will pull. The slew earns this. */
+const BOT_AIM_TOL = 0.05;
+/** How much of the mark's travel it leads. Deliberately not a solved intercept. */
+const BOT_LEAD = 0.55;
+/** A shell further off than this is not reacted to — it sees them late. */
+const BOT_THREAT_RANGE = 200;
+/** How far ahead the hull looks for something to grind against. */
+const BOT_PROBE = 46;
+
+/** Would a hull sitting here be inside a block or a wall? */
+function botFouls(world: TanksWorld, x: number, y: number): boolean {
+  for (const s of WALLS) if (boxHits(x, y, s)) return true;
+  for (const s of world.obstacles) if (boxHits(x, y, s)) return true;
+  return false;
+}
+
+/**
+ * Slab test: does the segment cross any of these rects, grown by `pad`?
+ *
+ * This is the whole of the bot's fire discipline — a shell that meets a block
+ * before it meets the mark comes back bounced, and a bounced shell kills the
+ * crew that fired it.
+ */
+function botSegmentBlocked(
+  x0: number,
+  y0: number,
+  x1: number,
+  y1: number,
+  solids: readonly Rect[],
+  pad: number
+): boolean {
+  const dx = x1 - x0;
+  const dy = y1 - y0;
+  for (const s of solids) {
+    const sx0 = s.x - pad;
+    const sx1 = s.x + s.w + pad;
+    const sy0 = s.y - pad;
+    const sy1 = s.y + s.h + pad;
+    let t0 = 0;
+    let t1 = 1;
+    if (dx === 0) {
+      if (x0 <= sx0 || x0 >= sx1) continue;
+    } else {
+      let a = (sx0 - x0) / dx;
+      let b = (sx1 - x0) / dx;
+      if (a > b) {
+        const swap = a;
+        a = b;
+        b = swap;
+      }
+      if (a > t0) t0 = a;
+      if (b < t1) t1 = b;
+      if (t0 >= t1) continue;
+    }
+    if (dy === 0) {
+      if (y0 <= sy0 || y0 >= sy1) continue;
+    } else {
+      let a = (sy0 - y0) / dy;
+      let b = (sy1 - y0) / dy;
+      if (a > b) {
+        const swap = a;
+        a = b;
+        b = swap;
+      }
+      if (a > t0) t0 = a;
+      if (b < t1) t1 = b;
+      if (t0 >= t1) continue;
+    }
+    return true;
+  }
+  return false;
+}
+
 /* --------------------------------- the def ---------------------------------- */
 
 export const tanks: RealtimeGameDef<TanksWorld, TanksInput> = {
@@ -758,6 +836,118 @@ export const tanks: RealtimeGameDef<TanksWorld, TanksInput> = {
       over,
       winner,
     };
+  },
+
+  /**
+   * A gunner that respects its own ricochet.
+   *
+   * It lays the turret on the nearest live rival — nearest, not "the other
+   * one", because past two seats there isn't one — and only pulls on a line it
+   * can see all the way through. It never banks a shot, which is exactly where
+   * a human beats it: it plays the line and not the geometry, so a block it
+   * cannot see past is cover it will not shoot through, and it can be walked
+   * round the far side of one all day. It also sees shells late and answers
+   * them by sliding off the line, which a shot from close in gets inside of.
+   */
+  bot(world, seat) {
+    const idle: TanksInput = { turn: 0, drive: 0, aim: null, fire: false };
+    const me = world.tanks[seat];
+    if (world.over || me.lives <= 0 || me.respawn > 0) return idle;
+
+    // The nearest hull still in it. A free-for-all has no "opponent".
+    let mark = -1;
+    let nearest = Infinity;
+    for (let j = 0; j < world.tanks.length; j++) {
+      if (j === seat) continue;
+      const other = world.tanks[j];
+      if (other.lives <= 0 || other.respawn > 0) continue;
+      const d = (other.x - me.x) ** 2 + (other.y - me.y) ** 2;
+      if (d < nearest) {
+        nearest = d;
+        mark = j;
+      }
+    }
+    if (mark < 0) return idle;
+
+    const them = world.tanks[mark];
+    const dist = Math.sqrt(nearest);
+    const bearing = Math.atan2(them.y - me.y, them.x - me.x);
+
+    // Lead part of the mark's travel over the shell's flight. Part, not all:
+    // a solved intercept hits a moving target every time and that is a wall.
+    const lead = (BOT_LEAD * dist * them.speed) / SHELL_SPEED;
+    const aim = Math.atan2(
+      them.y + Math.sin(them.hull) * lead - me.y,
+      them.x + Math.cos(them.hull) * lead - me.x
+    );
+
+    // Fire discipline is on the turret's *actual* bearing, not the one we just
+    // asked for — the slew means those differ for a good half second.
+    const dirX = Math.cos(me.turret);
+    const dirY = Math.sin(me.turret);
+    const muzzleX = me.x + dirX * MUZZLE;
+    const muzzleY = me.y + dirY * MUZZLE;
+    const endX = muzzleX + dirX * dist;
+    const endY = muzzleY + dirY * dist;
+    const fire =
+      me.reload === 0 &&
+      them.invuln === 0 &&
+      Math.abs(wrap(aim - me.turret)) < BOT_AIM_TOL &&
+      !botSegmentBlocked(muzzleX, muzzleY, endX, endY, WALLS, SHELL_R) &&
+      !botSegmentBlocked(muzzleX, muzzleY, endX, endY, world.obstacles, SHELL_R);
+
+    // Each seat circles its own way, or identical hulls in a symmetric arena
+    // drive in lockstep and every match is a draw.
+    const orbit = seat % 2 === 0 ? 1 : -1;
+
+    // Where we want to *travel*. The turret is steered separately, so backing
+    // off never means looking away.
+    let course = dist > BOT_FAR ? bearing : dist < BOT_NEAR ? bearing + Math.PI : bearing + orbit * (Math.PI / 2);
+
+    // Anything that can kill us: a rival's shell, or our own once it has
+    // bounced. Slide off its line rather than trying to out-run it.
+    for (const s of world.shells) {
+      if (s.owner === seat && s.bounces === 0) continue;
+      const sp = Math.sqrt(s.vx * s.vx + s.vy * s.vy);
+      if (sp === 0) continue;
+      const ux = s.vx / sp;
+      const uy = s.vy / sp;
+      const rx = me.x - s.x;
+      const ry = me.y - s.y;
+      const along = rx * ux + ry * uy;
+      if (along <= 0 || along > BOT_THREAT_RANGE) continue;
+      // Signed miss distance. Step further onto the side we are already on.
+      const off = rx * -uy + ry * ux;
+      if (Math.abs(off) > HIT_R + 16) continue;
+      const side = off >= 0 ? 1 : -1;
+      course = Math.atan2(ux * side, -uy * side);
+      break;
+    }
+
+    // Look a hull ahead along that course; a block there means grinding, so
+    // step the course round until something is open.
+    if (botFouls(world, me.x + Math.cos(course) * BOT_PROBE, me.y + Math.sin(course) * BOT_PROBE)) {
+      for (const swing of [0.9, -0.9, 1.9, -1.9, Math.PI]) {
+        const a = course + swing * orbit;
+        if (botFouls(world, me.x + Math.cos(a) * BOT_PROBE, me.y + Math.sin(a) * BOT_PROBE)) continue;
+        course = a;
+        break;
+      }
+    }
+
+    // Reverse rather than turn the whole hull round: the tracks are quicker
+    // backwards than the hull is through 180°.
+    let delta = wrap(course - me.hull);
+    let drive = 1;
+    if (delta > Math.PI / 2) {
+      delta -= Math.PI;
+      drive = -1;
+    } else if (delta < -Math.PI / 2) {
+      delta += Math.PI;
+      drive = -1;
+    }
+
+    return { turn: clamp(delta * 3, -1, 1), drive, aim, fire };
   },
 
   result(world): GameResult {

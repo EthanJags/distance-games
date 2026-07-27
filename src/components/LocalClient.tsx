@@ -1,14 +1,14 @@
 "use client";
 
 import Link from "next/link";
-import { createElement } from "react";
+import { createElement, useMemo } from "react";
 import { TouchControls } from "@/components/TouchControls";
 import { Button, Eyebrow, Panel, SeatMark, StatusLine } from "@/components/ui";
 import { getBoard } from "@/games/boards";
 import { getGame } from "@/games/registry";
 import { getRealtimeGame } from "@/games/realtime";
 import { getStage } from "@/games/stages";
-import { isRealtime, type GameResult, type PlayerMeta } from "@/games/types";
+import { isRealtime, type GameResult, type PlayerMeta, type Seat } from "@/games/types";
 import { LOCAL_NET, useLocalMatch } from "@/lib/local/useLocalMatch";
 import { useLocalTurns } from "@/lib/local/useLocalTurns";
 
@@ -23,10 +23,12 @@ import { useLocalTurns } from "@/lib/local/useLocalTurns";
  */
 
 /** Everyone is on this keyboard, so nobody needs a name typed for them. */
-function localPlayers(count: number): PlayerMeta[] {
+function localPlayers(count: number, solo = false): PlayerMeta[] {
   return Array.from({ length: count }, (_, i) => ({
     id: `local-${i}`,
-    name: `Player ${i + 1}`,
+    // Calling a machine "Player 2" is a small lie that makes the result screen
+    // read wrong ("Player 2 wins" when nobody was sitting there).
+    name: solo ? (i === 0 ? "You" : count > 2 ? `Bot ${i}` : "Bot") : `Player ${i + 1}`,
   }));
 }
 
@@ -95,23 +97,47 @@ function Missing({ what, id }: { what: string; id: string }) {
   );
 }
 
-export function LocalClient({ gameId, seatCount = 2 }: { gameId: string; seatCount?: number }) {
+export function LocalClient({
+  gameId,
+  seatCount = 2,
+  solo = false,
+}: {
+  gameId: string;
+  seatCount?: number;
+  solo?: boolean;
+}) {
   const realtime = getRealtimeGame(gameId);
-  if (realtime) return <LocalRealtime gameId={gameId} seatCount={seatCount} />;
+  if (realtime) return <LocalRealtime gameId={gameId} seatCount={seatCount} solo={solo} />;
   const turn = getGame(gameId);
-  if (turn && !isRealtime(turn)) return <LocalTurnBased gameId={gameId} seatCount={seatCount} />;
+  if (turn && !isRealtime(turn))
+    return <LocalTurnBased gameId={gameId} seatCount={seatCount} solo={solo} />;
   return <Missing what="game" id={gameId} />;
 }
 
 /* ---- realtime: one world, two sets of keys ------------------------------- */
 
-function LocalRealtime({ gameId, seatCount }: { gameId: string; seatCount: number }) {
+/** In solo play you are seat 0 and every other seat is the engine's own bot. */
+function botSeatsFor(seatCount: number, solo: boolean): Seat[] {
+  return solo ? Array.from({ length: seatCount - 1 }, (_, i) => i + 1) : [];
+}
+
+function LocalRealtime({
+  gameId,
+  seatCount,
+  solo,
+}: {
+  gameId: string;
+  seatCount: number;
+  solo: boolean;
+}) {
   const game = getRealtimeGame(gameId)!;
   // A fixed opening seed: the world must be identical on every visit for the
   // same reason it must match across two peers online — it is derived, never
   // rolled. `useLocalMatch` moves it on each rematch.
-  const { worldRef, setInput, result, playAgain, round } = useLocalMatch(game, 1, seatCount);
-  const players = localPlayers(seatCount);
+  // Stable across renders, or the simulation loop would restart every frame.
+  const botSeats = useMemo(() => botSeatsFor(seatCount, solo), [seatCount, solo]);
+  const { worldRef, setInput, result, playAgain, round } = useLocalMatch(game, 1, seatCount, botSeats);
+  const players = localPlayers(seatCount, solo);
   const stage = getStage(gameId);
   if (!stage) return <Missing what="stage" id={gameId} />;
 
@@ -134,7 +160,7 @@ function LocalRealtime({ gameId, seatCount }: { gameId: string; seatCount: numbe
           result,
         } as never)}
         {/* Synthesises each seat's own keys, so no stage needs touch code. */}
-        <TouchControls hotseatSeats={seatCount} />
+        <TouchControls hotseatSeats={solo ? 1 : seatCount} />
       </div>
       <Outcome result={result} players={players} onPlayAgain={playAgain} />
     </Shell>
@@ -143,7 +169,15 @@ function LocalRealtime({ gameId, seatCount }: { gameId: string; seatCount: numbe
 
 /* ---- turn-based: pass and play ------------------------------------------- */
 
-function LocalTurnBased({ gameId, seatCount }: { gameId: string; seatCount: number }) {
+function LocalTurnBased({
+  gameId,
+  seatCount,
+  solo,
+}: {
+  gameId: string;
+  seatCount: number;
+  solo: boolean;
+}) {
   const game = getGame(gameId)!;
   const {
     state,
@@ -157,8 +191,8 @@ function LocalTurnBased({ gameId, seatCount }: { gameId: string; seatCount: numb
     takeSeat,
     passDevice,
     playAgain,
-  } = useLocalTurns(game, seatCount);
-  const players = localPlayers(seatCount);
+  } = useLocalTurns(game, seatCount, useMemo(() => botSeatsFor(seatCount, solo), [seatCount, solo]));
+  const players = localPlayers(seatCount, solo);
   // Looked up from a module-level map and rendered via `createElement`, for the
   // same reason `RealtimeSurface` does it: this is a registry lookup, not a
   // component defined here, and the distinction matters to React's identity.

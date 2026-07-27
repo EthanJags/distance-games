@@ -543,6 +543,47 @@ function outcome(world: SoccerWorld): GameResult {
   return { over: true, winner: world.scores[0] > world.scores[1] ? 0 : 1 };
 }
 
+/* ---- bot ----------------------------------------------------------------- */
+
+/**
+ * Ticks between reads of the ball. Between them its picture is stale, so it
+ * arrives at a moving ball fractionally behind where the ball actually is —
+ * which is how a fifty-fifty gets lost. Reading every tick made it win every
+ * contact, and an opponent that wins every contact is a wall.
+ */
+const BOT_REACT = 6;
+/** How far off the ball it stages when it has to come round the far side. */
+const BOT_SWING = 95;
+/** Bulge on that swing, so the approach arcs around the ball, not through it. */
+const BOT_ARC = 70;
+/** Behind-the-ball test, px along the shooting line. */
+const BOT_BEHIND = 22;
+/** Inside this of its own line, a ball has no reachable far side; see `bot`. */
+const BOT_PANIC = 150;
+/** Distance over which the aim swings back from a clearance to the goal. */
+const BOT_PANIC_FADE = 220;
+/** The clearance direction, unit: up the pitch but mostly across it. */
+const BOT_CLEAR_X = 0.37;
+const BOT_CLEAR_Y = 0.93;
+/** How far off its own line it holds station when defending. */
+const BOT_GUARD = 165;
+/**
+ * A ball this close to its own line cannot be cleared: a car is wider than the
+ * gap left in front of it, so every contact available is a contact from the
+ * goal side, and the only place the ball can go is in. Inside this the bot
+ * stands off by the post instead of helping it over the line.
+ */
+const BOT_TABOO = 58;
+/** Ball this deep in its own half with the bot the wrong side of it: go home. */
+const BOT_RETREAT = 300;
+/** Meter it will not spend, so there is always something left for a duel. */
+const BOT_BOOST_KEEP = 22;
+/** Cone and range inside which spending boost is a shot rather than a waste. */
+const BOT_SHOT_CONE = 0.3;
+const BOT_SHOT_RANGE = 280;
+/** How much cheaper the opponent's route to the ball must be before it gives up on it. */
+const BOT_CONCEDE = 30;
+
 /* ---- the game ------------------------------------------------------------ */
 
 export const soccer: RealtimeGameDef<SoccerWorld, SoccerInput> = {
@@ -612,6 +653,147 @@ export const soccer: RealtimeGameDef<SoccerWorld, SoccerInput> = {
     if (ball.x >= GOAL_LINE_R && Math.abs(ball.y - CY) < GOAL_HALF) return concede(next, 1);
 
     return next;
+  },
+
+  /**
+   * A striker with a conscience.
+   *
+   * The rule it never breaks is the one that keeps it from scoring at its own
+   * end: it only drives through the ball from the far side of the shooting
+   * line, and when it is on the wrong side it arcs round rather than shoving.
+   * On top of that it judges two things. Boost is spent only on a shot already
+   * lined up or on getting home to a mouth the ball is running at — never to
+   * trundle up the pitch, and never down to nothing. And when the opponent will
+   * plainly win the ball in its own half it stops chasing and sits between the
+   * ball and the goal, because a challenge you lose is a challenge that leaves
+   * the mouth open.
+   *
+   * Its flaw is timing: it sees the ball up to `BOT_REACT` ticks late, so a
+   * ball moving quickly is one it arrives behind. Beat it by hitting the ball
+   * hard and across it, and by baiting it into a swing it can't reverse.
+   */
+  bot(world, seat, tick) {
+    const me = world.cars[seat];
+    // Between goals everyone sits on their spot, and `step` ignores input.
+    if (!me || world.kickoffIn > 0) return IDLE;
+
+    // The pitch has exactly two ends: the one you attack and the one you defend.
+    const attackX = seat === 0 ? GOAL_LINE_R : GOAL_LINE_L;
+    const ownX = seat === 0 ? GOAL_LINE_L : GOAL_LINE_R;
+    const foe = world.cars[seat === 0 ? 1 : 0];
+    const ball = world.ball;
+
+    // Lead the ball by roughly the time it takes to reach it, less however
+    // stale this read is. Close in, the staleness wins and it aims behind.
+    const rough = Math.abs(ball.x - me.x) + Math.abs(ball.y - me.y);
+    const horizon = clamp(rough / 1400, 0, 0.32) - (tick % BOT_REACT) / 60;
+    const px = clamp(ball.x + ball.vx * horizon, GOAL_LINE_L, GOAL_LINE_R);
+    const py = clamp(ball.y + ball.vy * horizon, BALL_R, FIELD_H - BALL_R);
+
+    // Where to hit the ball: at the mouth from anywhere useful. But a ball on
+    // your own line has no reachable far side — the boards are there — so as it
+    // gets deep the aim swings across the pitch and the shot becomes a
+    // clearance. Insisting on the goal down there is how a striker ends up
+    // grinding its own net, and every own goal it used to score started so.
+    const sx = attackX - px;
+    const sy = CY - py;
+    const slen = Math.sqrt(sx * sx + sy * sy) || 1;
+    const depth = Math.abs(px - ownX);
+    const panic = 1 - clamp((depth - BOT_PANIC) / BOT_PANIC_FADE, 0, 1);
+    const outX = (seat === 0 ? 1 : -1) * BOT_CLEAR_X;
+    const outY = py < CY ? -BOT_CLEAR_Y : BOT_CLEAR_Y;
+    let ux = (sx / slen) * (1 - panic) + outX * panic;
+    let uy = (sy / slen) * (1 - panic) + outY * panic;
+    const ulen = Math.sqrt(ux * ux + uy * uy) || 1;
+    ux /= ulen;
+    uy /= ulen;
+
+    const mx = me.x - px;
+    const my = me.y - py;
+    const reach = Math.sqrt(mx * mx + my * my);
+    const behind = mx * ux + my * uy < -BOT_BEHIND;
+
+    // Who wins the ball, counting the detour a car on the wrong side must make.
+    // The opponent's line runs at the other mouth, so it gets its own test.
+    const fx = px - foe.x;
+    const fy = py - foe.y;
+    const flen = Math.sqrt(fx * fx + fy * fy);
+    const vx = ownX - px;
+    const vy = CY - py;
+    const vlen = Math.sqrt(vx * vx + vy * vy) || 1;
+    const foeBehind = (-fx * vx - fy * vy) / vlen < -BOT_BEHIND;
+    const cost = reach + (behind ? 0 : BOT_SWING * 2);
+    const foeCost = flen + (foeBehind ? 0 : BOT_SWING * 2);
+
+    // Only ever gives up on the ball in its own half; conceding the midfield
+    // would just hand over the pitch. Being the wrong side of a ball that is
+    // already deep counts as giving it up — the swing round would take it past
+    // its own mouth, which is precisely when a miss costs a goal.
+    const homeward = seat === 0 ? px < CX : px > CX;
+    const standOff = depth < BOT_TABOO && Math.abs(py - CY) < GOAL_HALF + 20;
+    const defend =
+      !standOff && homeward && (foeCost < cost - BOT_CONCEDE || (depth < BOT_RETREAT && !behind));
+
+    let aimX: number;
+    let aimY: number;
+    let throttle = 1;
+    if (standOff) {
+      // Beside the post the ball is nearest, facing up the pitch: out of the
+      // way, but first to it the moment it comes back out.
+      aimX = ownX + (seat === 0 ? 90 : -90);
+      aimY = py < CY ? CY - GOAL_HALF - 45 : CY + GOAL_HALF + 45;
+      throttle = 0.7;
+    } else if (defend) {
+      // On the line from the goal to the ball, but never past the ball — being
+      // goal-side is the whole point, and a contact from there is a clearance.
+      const gx = px - ownX;
+      const gy = py - CY;
+      const glen = Math.sqrt(gx * gx + gy * gy) || 1;
+      const stand = Math.min(BOT_GUARD, glen * 0.6);
+      aimX = ownX + (gx / glen) * stand;
+      aimY = CY + (gy / glen) * stand;
+      const dx = aimX - me.x;
+      const dy = aimY - me.y;
+      // On station: creep at the ball rather than parking and watching it.
+      if (dx * dx + dy * dy < 60 * 60) {
+        aimX = px;
+        aimY = py;
+        throttle = 0.45;
+      }
+    } else if (behind) {
+      aimX = px + ux * 26;
+      aimY = py + uy * 26;
+    } else {
+      // Round the far side: back off along the shooting line, bulging to
+      // whichever side the car is already on so the arc misses the ball. The
+      // bulge grows as the ball gets closer, and that is the important part —
+      // a car already touching a ball it is the wrong side of has to peel off
+      // sideways, because anything else is a shove toward its own goal. Every
+      // own goal it scored came from swinging round through the ball.
+      const side = mx * -uy + my * ux < 0 ? -1 : 1;
+      const arc = BOT_ARC + clamp(BOT_PEEL - reach, 0, BOT_PEEL);
+      aimX = clamp(px - ux * BOT_SWING - uy * side * arc, GOAL_LINE_L + 30, GOAL_LINE_R - 30);
+      aimY = clamp(py - uy * BOT_SWING + ux * side * arc, 30, FIELD_H - 30);
+    }
+
+    const delta = wrapAngle(Math.atan2(aimY - me.y, aimX - me.x) - me.heading);
+    const steer = clamp(delta * 2.4, -1, 1);
+    const speed = Math.sqrt(me.vx * me.vx + me.vy * me.vy);
+
+    // Slow means either turning round or leaning on the boards, and from in
+    // here there is no telling which. Backing off fixes both. Against a wall it
+    // does so on a beat rather than every tick, because a car that reverses the
+    // instant it slows never gets a shot away in the first place. Reversing
+    // flips the steering sense, so the input flips with it.
+    const pinned =
+      me.x < GOAL_LINE_L + 40 || me.x > GOAL_LINE_R - 40 || me.y < 40 || me.y > FIELD_H - 40;
+    if (speed < 45 && (Math.abs(delta) > 1.7 || (pinned && (tick + seat * 71) % 150 < 45))) {
+      return { throttle: -1, steer: -steer, boost: false };
+    }
+
+    const shot = behind && Math.abs(delta) < BOT_SHOT_CONE && reach < BOT_SHOT_RANGE;
+    const scramble = defend && reach > 220 && me.boost > BOT_BOOST_KEEP * 2;
+    return { throttle, steer, boost: me.boost > BOT_BOOST_KEEP && (shot || scramble) };
   },
 
   result(world): GameResult {

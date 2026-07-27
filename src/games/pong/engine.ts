@@ -40,6 +40,15 @@ const SERVE_SPREAD = 0.5;
 const FACE_L = PADDLE_INSET + PADDLE_W;
 const FACE_R = FIELD_W - PADDLE_INSET - PADDLE_W;
 const PADDLE_HALF = PADDLE_H / 2;
+/**
+ * How far the bot may move its paddle in one tick. Below the ball's top speed
+ * on purpose: a paddle that can always arrive is a paddle you cannot beat.
+ */
+const PADDLE_TRACK = 6.1;
+/** The bot re-reads the ball this often, not every tick. */
+const BOT_REACT_TICKS = 5;
+/** How far it mis-leads the ball when it does look. */
+const BOT_LAG_SECONDS = 0.05;
 const PADDLE_MIN_Y = PADDLE_HALF;
 const PADDLE_MAX_Y = FIELD_H - PADDLE_HALF;
 
@@ -260,6 +269,42 @@ export const pong: RealtimeGameDef<PongWorld, PongInput> = {
     if (x - BALL_R > FIELD_W) return concede(next, 1);
 
     return next;
+  },
+
+  /**
+   * A returner, not a wall.
+   *
+   * It only commits once the ball is coming at it, and it aims at a point a
+   * little off the paddle's centre so the return has an angle on it — a bot
+   * that centres every ball plays a rally that never ends. `LAG` is what makes
+   * it beatable: it tracks the ball's *current* height rather than solving for
+   * where the ball will actually arrive, so a fast, steep shot gets past it.
+   */
+  bot(world, seat, tick) {
+    const me = world.paddles[seat];
+    const target = seat === 0 ? 0 : 1;
+    const incoming = target === 0 ? world.ball.vx < 0 : world.ball.vx > 0;
+
+    // Between points, and while the ball is leaving, drift back to the middle:
+    // covering the centre is the right idle position and it stops the paddle
+    // sitting wherever the last rally left it.
+    if (world.serveIn > 0 || !incoming) {
+      const home = FIELD_H / 2;
+      const drift = clamp(home, me - PADDLE_TRACK, me + PADDLE_TRACK);
+      return { paddle: clamp(drift, PADDLE_MIN_Y, PADDLE_MAX_Y) / FIELD_H };
+    }
+
+    /*
+      Re-aims only every few ticks. Tracking every frame made it unbeatable —
+      two of these rallied for six minutes without conceding a point — and an
+      opponent that never misses is not an opponent, it is a wall. Committing
+      late is also the mistake a human actually makes.
+    */
+    const held = tick - (tick % BOT_REACT_TICKS);
+    const bias = world.ball.y < FIELD_H / 2 ? PADDLE_HALF * 0.35 : -PADDLE_HALF * 0.35;
+    const want = world.ball.y + world.ball.vy * BOT_LAG_SECONDS * (held % 2 === 0 ? 0 : 1) + bias;
+    const stepped = clamp(want, me - PADDLE_TRACK, me + PADDLE_TRACK);
+    return { paddle: clamp(stepped, PADDLE_MIN_Y, PADDLE_MAX_Y) / FIELD_H };
   },
 
   result(world): GameResult {

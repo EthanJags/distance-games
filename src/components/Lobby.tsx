@@ -35,6 +35,8 @@ export type GameCard = {
   estMinutes: number;
   /** Player counts this game supports. */
   seats: number[];
+  /** True when the game can field a bot, so it can be played alone. */
+  solo: boolean;
 };
 
 export function Lobby({ games }: { games: GameCard[] }) {
@@ -60,7 +62,16 @@ export function Lobby({ games }: { games: GameCard[] }) {
     shelf, not a longer one wearing a lock.
   */
   const [seats, setSeats] = useState(2);
-  const shown = games.filter((g) => g.seats.includes(seats));
+  /*
+    1P is a seat count in the picker but not in the room: you still play a
+    two-seat game, the other chair is just filled by the engine. Keeping it in
+    the same control is worth the small dishonesty — "how many of us are there"
+    is one question, and answering "one" is the most common case of it.
+  */
+  const solo = seats === 1;
+  const shown = games.filter((g) =>
+    solo ? g.solo && g.seats.includes(2) : g.seats.includes(seats)
+  );
 
   function persistName(next: string) {
     setDraftName(next);
@@ -70,8 +81,8 @@ export function Lobby({ games }: { games: GameCard[] }) {
   async function startGame(gameId: string) {
     setError(null);
     // Hot-seat needs no room, so there is nothing to await and nothing to fail.
-    if (mode === "local") {
-      router.push(`/local/${gameId}?seats=${seats}`);
+    if (mode === "local" || solo) {
+      router.push(solo ? `/local/${gameId}?seats=2&solo=1` : `/local/${gameId}?seats=${seats}`);
       return;
     }
     setBusy(gameId);
@@ -227,7 +238,7 @@ export function Lobby({ games }: { games: GameCard[] }) {
             aria-label="How many players"
             className="inline-flex border-2 border-[var(--ink)] bg-[var(--card)]"
           >
-            {[2, 3, 4].map((n) => (
+            {[1, 2, 3, 4].map((n) => (
               <button
                 key={n}
                 role="radio"
@@ -270,9 +281,11 @@ export function Lobby({ games }: { games: GameCard[] }) {
             ))}
           </div>
           <p className="max-w-[40ch] text-sm leading-[1.6] text-[var(--muted)]">
-            {mode === "online"
+            {solo
+              ? "You against the machine. No room, no link, nobody to wait for."
+              : mode === "online"
               ? "Starts a room and gives you a link to send. You play from wherever you are."
-              : "Both players on this one keyboard. No room, no link, no waiting."}
+                : "Both players on this one keyboard. No room, no link, no waiting."}
           </p>
         </div>
 
@@ -301,9 +314,11 @@ export function Lobby({ games }: { games: GameCard[] }) {
                     <span className="eyebrow text-[var(--ink)]">
                       {busy === game.id
                         ? "Starting…"
-                        : mode === "local"
-                          ? "Same screen →"
-                          : "Start →"}
+                        : solo
+                          ? "Play the bot →"
+                          : mode === "local"
+                            ? "Same screen →"
+                            : "Start →"}
                     </span>
                   </span>
                 </span>
@@ -313,8 +328,9 @@ export function Lobby({ games }: { games: GameCard[] }) {
         </ul>
         {shown.length === 0 ? (
           <p className="mt-7 max-w-[46ch] text-sm leading-[1.6] text-[var(--muted)]">
-            Nothing seats {seats} players yet. Most of these games are duels —
-            try 2P, or pick a game below that says otherwise.
+            {solo
+              ? "No game here can field a bot yet."
+              : `Nothing seats ${seats} players yet. Most of these games are duels — try 2P, or pick a game below that says otherwise.`}
           </p>
         ) : null}
       </section>

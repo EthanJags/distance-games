@@ -305,6 +305,70 @@ function stepFighter(f0: Fighter, seat: PlayerIndex, input: PlatformerInput, dt:
   return f;
 }
 
+/* ----------------------------------- bot ----------------------------------- */
+
+/** What a full jump clears, less a margin for the flat top of the arc. */
+const BOT_REACH = 140;
+/** Horizontal run-up from which a jump still lands on the ledge. */
+const BOT_RUNUP = 105;
+/** Feet within this of the rival's are the same tier — the gun is already level. */
+const BOT_TIER = 40;
+/** It ignores a bullet further off than this: it reacts late, on purpose. */
+const BOT_DODGE_RANGE = 190;
+/**
+ * How far off it wants to stand. The muzzle sits 20px along the barrel, so a
+ * bot that walks all the way onto its rival spawns its bullets past them and
+ * empties the magazine into thin air — the first version of this did exactly
+ * that and took ten minutes to land three hits.
+ */
+const BOT_STANDOFF = 130;
+
+function clamp(v: number, lo: number, hi: number): number {
+  return v < lo ? lo : v > hi ? hi : v;
+}
+
+/** Nothing solid between two points on one flat line — the only line a shot takes. */
+function botClearLane(x0: number, x1: number, y: number): boolean {
+  const lo = Math.min(x0, x1);
+  const hi = Math.max(x0, x1);
+  for (const s of SOLIDS) {
+    if (y < s.y || y > s.y + s.h) continue;
+    if (s.x < hi && s.x + s.w > lo) return false;
+  }
+  return true;
+}
+
+/** The ledge to take next on the way up toward `towardX`, if one is in reach. */
+function botLedge(f: Fighter, towardX: number): Solid | null {
+  const feet = f.y + PLAYER_H;
+  const cx = f.x + PLAYER_W / 2;
+  let best: Solid | null = null;
+  let bestCost = Infinity;
+  for (const s of SOLIDS) {
+    const rise = feet - s.y;
+    if (rise < 24 || rise > BOT_REACH) continue;
+    // The side walls are tall, not standable — a ledge has to be wider than you.
+    if (s.w < PLAYER_W * 2) continue;
+    const landing = clamp(towardX, s.x + PLAYER_W, s.x + s.w - PLAYER_W);
+    const cost = Math.abs(landing - cx) + rise * 0.25;
+    if (cost < bestCost) {
+      bestCost = cost;
+      best = s;
+    }
+  }
+  return best;
+}
+
+/** The surface underfoot, so a bot on a tier knows where the tier ends. */
+function botStanding(f: Fighter): Solid | null {
+  const feet = f.y + PLAYER_H;
+  for (const s of SOLIDS) {
+    if (Math.abs(feet - s.y) > 2) continue;
+    if (f.x + PLAYER_W > s.x && f.x < s.x + s.w) return s;
+  }
+  return null;
+}
+
 /* --------------------------------- the def --------------------------------- */
 
 export const platformer: RealtimeGameDef<PlatformerWorld, PlatformerInput> = {
@@ -481,6 +545,96 @@ export const platformer: RealtimeGameDef<PlatformerWorld, PlatformerInput> = {
       over,
       winner,
     };
+  },
+
+  /**
+   * A brawler, not an aimbot.
+   *
+   * It climbs to the rival's tier, plants itself once the lane is clear and
+   * fires down it. The barrel points wherever it last walked, so every change
+   * of mind costs it the beat it takes to turn around — which is the hole in
+   * it: cross its face and it has to walk back the other way before it can
+   * answer, and it dodges by jumping, which does nothing at point-blank range.
+   */
+  bot(world, seat) {
+    const idle: PlatformerInput = { left: false, right: false, jump: false, shoot: false };
+    const me = world.fighters[seat];
+    if (world.over || me.respawn > 0) return idle;
+    const them = world.fighters[seat === 0 ? 1 : 0];
+
+    const myCx = me.x + PLAYER_W / 2;
+    // The muzzle line. Flat by design, so height is solved by jumping.
+    const myCy = me.y + PLAYER_H / 2 - 2;
+    const theirCx = them.x + PLAYER_W / 2;
+    /** Positive means they are above us. */
+    const rise = me.y - them.y;
+
+    // A shot only connects when their box straddles that line, and only in the
+    // direction we happen to be facing.
+    const level = myCy > them.y - BULLET_R && myCy < them.y + PLAYER_H + BULLET_R;
+    const lane = them.respawn === 0 && level && botClearLane(myCx, theirCx, myCy);
+    const facing = (theirCx - myCx) * me.facing > 0;
+
+    // Dodge: a bullet on our own line is a hit unless the feet leave it.
+    let wantJump = false;
+    for (const b of world.bullets) {
+      if (b.owner === seat) continue;
+      if (b.y < me.y || b.y > me.y + PLAYER_H) continue;
+      if ((myCx - b.x) * b.vx <= 0) continue; // travelling away
+      if (Math.abs(b.x - myCx) > BOT_DODGE_RANGE) continue;
+      wantJump = true;
+      break;
+    }
+
+    // Two of these in a mirrored arena plant at the same instant, trade shot
+    // for shot and draw every match. The range each seat will open fire from
+    // is offset so the mirror breaks.
+    const reach = 420 - (seat % 2) * 150;
+
+    const gap = theirCx - myCx;
+    // Hold the standoff whatever else is going on — including while they are
+    // down, or it parks on the respawn point and shoots over their head.
+    let targetX = theirCx - (gap >= 0 ? 1 : -1) * BOT_STANDOFF;
+    let planted = false;
+    if (rise > BOT_TIER) {
+      const ledge = botLedge(me, theirCx);
+      if (ledge) {
+        targetX = clamp(theirCx, ledge.x + PLAYER_W, ledge.x + ledge.w - PLAYER_W);
+        if (me.onGround && Math.abs(targetX - myCx) < BOT_RUNUP) wantJump = true;
+      }
+    } else if (rise < -BOT_TIER) {
+      // Pacing a ledge over their head shoots nothing, so walk off the near end.
+      const under = botStanding(me);
+      if (under && under.w < FIELD_W && Math.abs(gap) < 90) {
+        const toLeft = myCx - under.x;
+        targetX = toLeft < under.x + under.w - myCx ? under.x - 40 : under.x + under.w + 40;
+      }
+    } else if (lane && Math.abs(gap) < reach) {
+      // Standing still is also what holds the barrel on them — facing follows
+      // the last step taken, so walking is the one thing that spoils the aim.
+      planted = facing;
+    }
+
+    let left = false;
+    let right = false;
+    if (!planted) {
+      const dx = targetX - myCx;
+      if (dx > 10) right = true;
+      else if (dx < -10) left = true;
+    }
+    // Nowhere to walk and pointing the wrong way: tap round to face them.
+    if (!left && !right && !facing && Math.abs(rise) <= BOT_TIER) {
+      if (theirCx > myCx) right = true;
+      else left = true;
+    }
+
+    // Press jump only where it does something: from the ground to start one,
+    // and while still climbing to keep the arc from being cut short. Letting
+    // go at the apex is what makes the next press an edge at all.
+    const jump =
+      (wantJump && (me.onGround || me.coyote > 0)) || (!me.onGround && me.vy < JUMP_CUT_VY);
+
+    return { left, right, jump, shoot: lane && facing };
   },
 
   result(world) {

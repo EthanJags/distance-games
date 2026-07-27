@@ -12,6 +12,20 @@ import type { ComponentType } from "react";
 export type PlayerIndex = number;
 export type Seat = PlayerIndex;
 
+/**
+ * True when a game can fill a seat itself, which is what one-player mode needs.
+ *
+ * Realtime games are wrapped by `realtimeServerGame` before the shelf ever sees
+ * them, and the wrapper cannot carry the bot itself — a realtime bot returns an
+ * input per tick, a turn-based one returns a move — so it forwards this flag
+ * instead. Checking only for the method would report every realtime game as
+ * having no opponent.
+ */
+export function hasBot(game: AnyGameDef): boolean {
+  if ((game as { solo?: boolean }).solo === true) return true;
+  return typeof (game as { bot?: unknown }).bot === "function";
+}
+
 /** Player counts a game supports. Absent means the original two-player duel. */
 export function seatsFor(game: AnyGameDef): readonly number[] {
   return game.seats ?? [2];
@@ -47,6 +61,8 @@ export interface GameDef<S = unknown, M = unknown, V = unknown> {
   estMinutes: number;
   /** Player counts this game supports. Omit for a two-player-only game. */
   seats?: readonly number[];
+  /** Set by `realtimeServerGame` to forward a realtime engine's own bot. */
+  solo?: boolean;
 
   /**
    * `firstPlayer` alternates between games in a room so the first-move
@@ -64,6 +80,16 @@ export interface GameDef<S = unknown, M = unknown, V = unknown> {
   currentPlayer(state: S): PlayerIndex | null;
   /** Must validate everything, including whether it's this player's turn. */
   applyMove(state: S, player: PlayerIndex, move: M): MoveOutcome<S>;
+  /**
+   * A move for a seat nobody is sitting in. Declaring this is what makes a game
+   * playable alone.
+   *
+   * It only ever runs in the player's own browser, so it may be as expensive as
+   * it likes and need not be pure — but it must always return a *legal* move or
+   * null, because the shell feeds it straight to `applyMove` and a bot that
+   * gets rejected is a game that stops.
+   */
+  bot?(state: S, seat: PlayerIndex): M | null;
   result(state: S): GameResult;
   /** Projection for one viewer. Must strip anything they shouldn't see. */
   view(state: S, viewer: PlayerIndex): V;
@@ -120,6 +146,15 @@ export type RealtimeGameDef<W = unknown, I = unknown> = {
    * and the array is as long as the match has seats.
    */
   step(world: W, inputs: readonly I[], dt: number): W;
+  /**
+   * The input a seat with nobody behind it would give. Declaring this is what
+   * makes a game playable alone.
+   *
+   * Runs locally once per tick per bot seat and never crosses the wire, so it
+   * may read the whole world — including what a human could not see. Keeping it
+   * honest is a design choice, not something the platform enforces.
+   */
+  bot?(world: W, seat: Seat, tick: number): I;
   result(world: W): GameResult;
 
   /**

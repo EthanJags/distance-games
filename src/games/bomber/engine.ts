@@ -373,6 +373,147 @@ export function isOpen(world: BomberWorld, cx: number, cy: number): boolean {
   return !world.bombs.some((b) => b.cx === cx && b.cy === cy);
 }
 
+/* ---- bot ---------------------------------------------------------------- */
+
+/** What a cell carries when nothing at all is due to burn it. */
+const BOT_CLEAR = 9999;
+/** Ticks of daylight the bot wants before it will set foot on a cell. */
+const BOT_MARGIN = 30;
+/** How far the searches look. Past this it isn't a plan, it's a wander. */
+const BOT_DEPTH = 10;
+
+/** Does this bomb's cross reach that cell? Arms stop at hard, and on soft. */
+function botReaches(tiles: Tile[], b: Bomb, cx: number, cy: number): boolean {
+  if (b.cx === cx && b.cy === cy) return true;
+  if (b.cx !== cx && b.cy !== cy) return false;
+  const n = Math.abs(cx - b.cx) + Math.abs(cy - b.cy);
+  if (n > b.radius) return false;
+  const dx = Math.sign(cx - b.cx);
+  const dy = Math.sign(cy - b.cy);
+  for (let r = 1; r <= n; r++) {
+    const tile = tiles[cellIndex(b.cx + dx * r, b.cy + dy * r)];
+    if (tile === HARD) return false;
+    if (tile === SOFT) return r === n;
+  }
+  return true;
+}
+
+/**
+ * Ticks until each cell catches fire, `BOT_CLEAR` where nothing is coming.
+ *
+ * This map is the whole of the bot's self-preservation, and the bomb it just
+ * dropped is in it exactly like anyone else's — which is what stops the one
+ * mistake that matters here, dropping a bomb and standing next to it.
+ */
+function botDanger(world: BomberWorld, extra: Bomb | null): Int16Array {
+  const danger = new Int16Array(COLS * ROWS).fill(BOT_CLEAR);
+  const bombs = extra ? [...world.bombs, extra] : world.bombs;
+  const fuses = bombs.map((b) => b.fuse);
+
+  // A cross that reaches another bomb sets it off early. Relaxing twice
+  // settles any chain this arena holds in practice.
+  for (let pass = 0; pass < 2; pass++) {
+    let changed = false;
+    for (let i = 0; i < bombs.length; i++) {
+      for (let j = 0; j < bombs.length; j++) {
+        if (i === j || fuses[i] >= fuses[j]) continue;
+        if (!botReaches(world.tiles, bombs[i], bombs[j].cx, bombs[j].cy)) continue;
+        fuses[j] = fuses[i];
+        changed = true;
+      }
+    }
+    if (!changed) break;
+  }
+
+  for (let i = 0; i < bombs.length; i++) {
+    const b = bombs[i];
+    const t = fuses[i];
+    const centre = cellIndex(b.cx, b.cy);
+    if (t < danger[centre]) danger[centre] = t;
+    for (const [dx, dy] of DIRS) {
+      for (let r = 1; r <= b.radius; r++) {
+        const cx = b.cx + dx * r;
+        const cy = b.cy + dy * r;
+        if (cx < 0 || cy < 0 || cx >= COLS || cy >= ROWS) break;
+        const cell = cellIndex(cx, cy);
+        const tile = world.tiles[cell];
+        if (tile === HARD) break;
+        if (t < danger[cell]) danger[cell] = t;
+        if (tile === SOFT) break;
+      }
+    }
+  }
+
+  // Burning now.
+  for (const f of world.flames) danger[cellIndex(f.cx, f.cy)] = 0;
+
+  // Sudden death drops walls down a fixed spiral, and a wall lands on you
+  // whatever you are standing on — so the next few cells are danger too.
+  if (world.tick >= SUDDEN_START - 120) {
+    const end = Math.min(world.closing + 4, SPIRAL.length);
+    for (let i = world.closing; i < end; i++) {
+      const due = Math.max(0, SUDDEN_START + i * SUDDEN_INTERVAL - world.tick);
+      const cell = SPIRAL[i];
+      if (due < danger[cell]) danger[cell] = due;
+    }
+  }
+
+  return danger;
+}
+
+/**
+ * Breadth-first over walkable cells, stopping at the first one `want` takes.
+ * Returns which way to step out of the start cell.
+ *
+ * A cell that will be burning by the time the walk arrives is not walked
+ * through: the timing is the point here, not the geometry.
+ */
+function botWalk(
+  world: BomberWorld,
+  danger: Int16Array,
+  bombAt: Uint8Array,
+  start: number,
+  ticksPerCell: number,
+  want: (cell: number, dist: number) => boolean
+): number {
+  const size = COLS * ROWS;
+  const from = new Int16Array(size).fill(-1);
+  const dist = new Int16Array(size).fill(-1);
+  const queue = new Int16Array(size);
+  let head = 0;
+  let tail = 0;
+  queue[tail++] = start;
+  dist[start] = 0;
+
+  while (head < tail) {
+    const cell = queue[head++];
+    const d = dist[cell];
+    if (d > 0 && want(cell, d)) {
+      // Back down the chain to the step that leaves the start cell.
+      let c = cell;
+      while (from[c] !== start) c = from[c];
+      const dx = (c % COLS) - (start % COLS);
+      return dx === 1 ? 1 : dx === -1 ? 3 : c > start ? 2 : 0;
+    }
+    if (d >= BOT_DEPTH) continue;
+    const cx = cell % COLS;
+    const cy = (cell - cx) / COLS;
+    for (let i = 0; i < 4; i++) {
+      const nx = cx + DIRS[i][0];
+      const ny = cy + DIRS[i][1];
+      if (nx < 0 || ny < 0 || nx >= COLS || ny >= ROWS) continue;
+      const nc = cellIndex(nx, ny);
+      if (dist[nc] >= 0) continue;
+      if (world.tiles[nc] !== EMPTY || bombAt[nc] === 1) continue;
+      if (danger[nc] <= (d + 1) * ticksPerCell + BOT_MARGIN) continue;
+      dist[nc] = d + 1;
+      from[nc] = cell;
+      queue[tail++] = nc;
+    }
+  }
+  return -1;
+}
+
 /* ---- the game ----------------------------------------------------------- */
 
 export const bomber: RealtimeGameDef<BomberWorld, BomberInput> = {
@@ -661,6 +802,124 @@ export const bomber: RealtimeGameDef<BomberWorld, BomberInput> = {
       over,
       winner,
     };
+  },
+
+  /**
+   * A digger that knows where its own blast goes.
+   *
+   * Every tick it builds a map of when each cell will be on fire, and every
+   * decision reads it: it will not step onto a cell that burns before it can
+   * be out the other side, and it will not drop a bomb at all unless a cell it
+   * can still reach afterwards is clear of the cross. Retreating is not a rule
+   * bolted on — the bomb it just dropped is in the same map as everyone
+   * else's, so the tick after the drop it is already running.
+   *
+   * Where a human beats it: it only threatens someone already lined up in a
+   * row or a column with it, so it never cuts you off and never bombs where
+   * you are *going*. It also prefers opening blocks to hunting, which leaves
+   * it out in the open on a fresh maze, and it retreats to the nearest safe
+   * cell rather than the best one — a second bomb on that cell traps it.
+   */
+  bot(world, seat) {
+    const me = world.bombers[seat];
+    const input: BomberInput = { up: false, down: false, left: false, right: false, drop: false };
+    if (world.over || !me || me.lives <= 0 || me.respawn > 0) return input;
+
+    const cx = cellOf(me.x);
+    const cy = cellOf(me.y);
+    const here = cellIndex(cx, cy);
+    const danger = botDanger(world, null);
+    // Cells per tick, from this bomber's own boots. Six cells is a full fuse.
+    const ticksPerCell = (CELL * 60) / speedOf(me);
+
+    const bombAt = new Uint8Array(COLS * ROWS);
+    for (const b of world.bombs) bombAt[cellIndex(b.cx, b.cy)] = 1;
+
+    let dir = -1;
+    const cornered = danger[here] <= BOT_MARGIN;
+    if (cornered) {
+      // Standing in a cross. Nothing else matters until it is out of one.
+      dir = botWalk(world, danger, bombAt, here, ticksPerCell, (cell) => danger[cell] === BOT_CLEAR);
+      if (dir < 0) {
+        // Walled in with no clear cell in reach: take the one that burns last.
+        let latest = danger[here];
+        for (let i = 0; i < 4; i++) {
+          const nx = cx + DIRS[i][0];
+          const ny = cy + DIRS[i][1];
+          if (nx < 0 || ny < 0 || nx >= COLS || ny >= ROWS) continue;
+          const nc = cellIndex(nx, ny);
+          if (world.tiles[nc] !== EMPTY || bombAt[nc] === 1) continue;
+          if (danger[nc] <= latest) continue;
+          latest = danger[nc];
+          dir = i;
+        }
+      }
+    } else {
+      // Drop when it opens something or threatens someone — and only when the
+      // ground it needs afterwards actually exists.
+      const live = world.bombs.reduce((n, b) => (b.owner === seat ? n + 1 : n), 0);
+      if (!me.dropHeld && live < me.bombCap && world.tiles[here] === EMPTY && bombAt[here] === 0) {
+        const hypo: Bomb = {
+          id: -1,
+          cx,
+          cy,
+          owner: seat,
+          fuse: FUSE_TICKS,
+          radius: me.radius,
+          pass: [],
+        };
+        let worth = false;
+        for (const [dx, dy] of DIRS) {
+          const nx = cx + dx;
+          const ny = cy + dy;
+          if (nx < 0 || ny < 0 || nx >= COLS || ny >= ROWS) continue;
+          if (world.tiles[cellIndex(nx, ny)] === SOFT) worth = true;
+        }
+        if (!worth) {
+          for (let j = 0; j < world.bombers.length; j++) {
+            if (j === seat) continue;
+            const other = world.bombers[j];
+            if (other.lives <= 0 || other.respawn > 0 || other.invuln > 0) continue;
+            if (botReaches(world.tiles, hypo, cellOf(other.x), cellOf(other.y))) worth = true;
+          }
+        }
+        if (worth) {
+          const after = botDanger(world, hypo);
+          input.drop =
+            botWalk(world, after, bombAt, here, ticksPerCell, (cell) => after[cell] === BOT_CLEAR) >=
+            0;
+        }
+      }
+
+      // Dropping lands on the cell underfoot, so it stands still for the one
+      // tick that takes rather than laying the bomb somewhere it didn't plan.
+      if (!input.drop) {
+        dir = botWalk(world, danger, bombAt, here, ticksPerCell, (cell) => {
+          const c = cell % COLS;
+          const r = (cell - c) / COLS;
+          for (const [dx, dy] of DIRS) {
+            const nx = c + dx;
+            const ny = r + dy;
+            if (nx < 0 || ny < 0 || nx >= COLS || ny >= ROWS) continue;
+            if (world.tiles[cellIndex(nx, ny)] === SOFT) return true;
+          }
+          for (const u of world.powerups) if (u.cx === c && u.cy === r) return true;
+          for (let j = 0; j < world.bombers.length; j++) {
+            if (j === seat) continue;
+            const other = world.bombers[j];
+            if (other.lives <= 0 || other.respawn > 0) continue;
+            if (cellOf(other.x) === c && cellOf(other.y) === r) return true;
+          }
+          return false;
+        });
+      }
+    }
+
+    if (dir === 0) input.up = true;
+    else if (dir === 1) input.right = true;
+    else if (dir === 2) input.down = true;
+    else if (dir === 3) input.left = true;
+    return input;
   },
 
   result(world): GameResult {

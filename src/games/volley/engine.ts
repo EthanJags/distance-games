@@ -332,6 +332,25 @@ function serve(world: VolleyWorld): VolleyWorld {
   };
 }
 
+/* ---- bot ---------------------------------------------------------------- */
+
+/**
+ * How far ahead the bot will read a ball, in seconds. Past this it plays the
+ * ball where it is rather than where it is going, which is what makes it
+ * beatable: a high lob hangs longer than this and it commits late to it.
+ * Tracking the true landing point made two of these rally until the clock.
+ */
+const BOT_READ_SECONDS = 0.42;
+/** It stands this far off the ball, so the dome's normal sends the shot across. */
+const BOT_HIT_OFFSET = 26;
+/** Slop before it bothers to move. Without it the slime jitters on the spot. */
+const BOT_DEADZONE = 9;
+/** Horizontal window a ball has to be inside before the bot leaves the floor. */
+const BOT_JUMP_X = 46;
+/** Jump at a descending ball inside this height band above the floor. */
+const BOT_JUMP_LOW = SLIME_R + BALL_R;
+const BOT_JUMP_HIGH = 240;
+
 /* ---- the game ----------------------------------------------------------- */
 
 export const volley: RealtimeGameDef<VolleyWorld, VolleyInput> = {
@@ -439,6 +458,53 @@ export const volley: RealtimeGameDef<VolleyWorld, VolleyInput> = {
     }
 
     return next;
+  },
+
+  /**
+   * A receiver. It only plays the ball on its own half, and it stands to the
+   * *back* of it rather than under it — the normal runs from the slime's centre
+   * through the ball, so being a slime-width behind the ball is what turns a
+   * return into a shot across the net instead of one straight back up.
+   *
+   * The reading is deliberately short-sighted. It solves the parabola for when
+   * the ball drops to hitting height, but only trusts that solution for
+   * `BOT_READ_SECONDS`, and it models neither the walls nor the net. A lob, and
+   * anything played off the side wall, arrives somewhere it wasn't looking.
+   */
+  bot(world, seat) {
+    const me = world.slimes[seat];
+    const ball = world.ball;
+    const ours = seat === 0 ? ball.x < FIELD_W / 2 : ball.x >= FIELD_W / 2;
+
+    // Where the ball comes down to a height the slime can reach, taking the
+    // descending root. A ball that never gets that low reads as "where it is".
+    const contactY = FLOOR_Y - SLIME_R;
+    const disc = ball.vy * ball.vy + 2 * BALL_GRAVITY * (contactY - ball.y);
+    const fall = disc > 0 ? (-ball.vy + Math.sqrt(disc)) / BALL_GRAVITY : 0;
+    const read = clamp(fall, 0, BOT_READ_SECONDS);
+    const meet = ball.x + ball.vx * read;
+
+    // Off the ball on the near side, so the shot leaves toward the other court.
+    // Off the ball, not off the court: the engine clamps to the court anyway,
+    // but aiming inside it stops the slime pinning itself to a wall.
+    const [lo, hi] = courtBounds(seat);
+    const want = ours
+      ? clamp(meet + (seat === 0 ? -BOT_HIT_OFFSET : BOT_HIT_OFFSET), lo, hi)
+      : homeX(seat);
+    const dx = want - me.x;
+
+    // Meeting the ball high is what puts it away; jumping at one that is out of
+    // reach is how you lose the next point standing in the wrong place.
+    const above = FLOOR_Y - ball.y;
+    const jump =
+      ours &&
+      me.onGround &&
+      ball.vy > 0 &&
+      Math.abs(ball.x - me.x) < BOT_JUMP_X &&
+      above > BOT_JUMP_LOW &&
+      above < BOT_JUMP_HIGH;
+
+    return { left: dx < -BOT_DEADZONE, right: dx > BOT_DEADZONE, jump };
   },
 
   result(world): GameResult {

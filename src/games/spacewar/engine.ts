@@ -263,6 +263,43 @@ function respawnShip(s: Ship, seat: PlayerIndex): void {
   s.burn = 0;
 }
 
+/* ---------------------------------- bot ------------------------------------ */
+
+/** Radii the bot will fly between. Inside the lower one the well gets away from it. */
+const BOT_BAND_LO = 150;
+const BOT_BAND_HI = 330;
+/** Where it waits when there is nobody to chase. The spawn orbit. */
+const BOT_ORBIT_R = 250;
+/**
+ * How far off the rival's radius it flies while closing. The whole of its
+ * pursuit: a lower orbit is a faster one, so dropping below a rival you are
+ * behind is how you catch them and rising above one you are ahead of is how
+ * you let them catch you. Steering at them directly only feeds the star.
+ */
+const BOT_CHASE_GAP = 60;
+/** Inside this much phase it stops manoeuvring and starts shooting, radians. */
+const BOT_PHASE_CLOSE = 0.55;
+/**
+ * And then holds this far off their radius anyway. Two hulls meeting kills
+ * both, which is a trade neither side chose; flying a track beside theirs
+ * rather than on it keeps the duel a gunnery problem.
+ */
+const BOT_STANDOFF = 32;
+/** Ticks the bot projects its own trajectory ahead, looking for the star. */
+const BOT_PROBE_TICKS = 60;
+/** Two ticks a probe step: thirty iterations of Euler, which is a rounding cost. */
+const BOT_PROBE_DT = 2 / 60;
+/** Under this much warning, hyperspace is the only thing left that works. */
+const BOT_PANIC_TICKS = 22;
+/** Velocity error, units/s, the bot will tolerate before spending fuel on it. */
+const BOT_BURN_ERR = 34;
+/** It stops correcting the orbit below this, so a real emergency still has fuel. */
+const BOT_FUEL_FLOOR = 28;
+/** Nose-on-target tolerance for pulling the trigger, radians. */
+const BOT_FIRE_CONE = 0.13;
+/** Don't waste a torpedo on a shot whose line passes this close to the star. */
+const BOT_STAR_SHADOW = STAR_R + 34;
+
 /* --------------------------------- the def --------------------------------- */
 
 export const spacewar: RealtimeGameDef<SpacewarWorld, SpacewarInput> = {
@@ -539,6 +576,147 @@ export const spacewar: RealtimeGameDef<SpacewarWorld, SpacewarInput> = {
       debris: debris.length > MAX_DEBRIS ? debris.slice(debris.length - MAX_DEBRIS) : debris,
       over,
       winner,
+    };
+  },
+
+  /**
+   * A pilot, not a duellist.
+   *
+   * Steering at the enemy is the losing move here — the star is between you far
+   * more often than not, and anything aimed through it arrives as debris. So
+   * the bot has exactly one job it never abandons: hold a circular orbit at its
+   * seat's radius. It works out the velocity that orbit wants, burns toward it
+   * when the error is worth fuel, and coasts the rest of the time.
+   *
+   * Coasting is when it fights. With no burn to point the nose at, the nose
+   * goes onto a lead on the enemy instead, and the trigger comes down when the
+   * shot is on and the star isn't in the way. That is the whole tactic: fly
+   * well, shoot what drifts past.
+   *
+   * Hyperspace is kept for what it is — a one-in-seven chance of dying that
+   * leaves you motionless wherever it drops you. It only gets pressed when the
+   * projection says the star has it in under `BOT_PANIC_TICKS`.
+   */
+  bot(world, seat) {
+    const coast: SpacewarInput = {
+      left: false,
+      right: false,
+      thrust: false,
+      fire: false,
+      hyper: false,
+    };
+    const s = world.ships[seat];
+    if (world.over || s.respawn > 0) return coast;
+
+    const rx = s.x - STAR_X;
+    const ry = s.y - STAR_Y;
+    const r = Math.max(1, Math.sqrt(rx * rx + ry * ry));
+    const ux = rx / r;
+    const uy = ry / r;
+    // The prograde tangent, taken in whichever sense the ship already turns.
+    // Reversing that would cost twice the orbital speed to buy nothing.
+    const spin = rx * s.vy - ry * s.vx >= 0 ? 1 : -1;
+    const tx = -uy * spin;
+    const ty = ux * spin;
+
+    // Ballistic projection, no thrust, two ticks a step. It ignores the wrap,
+    // which only misreads ships out at the corners — and nothing out there is
+    // about to fall into anything.
+    let danger = 0;
+    {
+      let px = s.x;
+      let py = s.y;
+      let pvx = s.vx;
+      let pvy = s.vy;
+      for (let i = 2; i <= BOT_PROBE_TICKS; i += 2) {
+        const g = gravity(px, py);
+        pvx += g.ax * BOT_PROBE_DT;
+        pvy += g.ay * BOT_PROBE_DT;
+        px += pvx * BOT_PROBE_DT;
+        py += pvy * BOT_PROBE_DT;
+        if (starDist2(px, py) < (STAR_HAZARD_R + SHIP_R) ** 2) {
+          danger = i;
+          break;
+        }
+      }
+    }
+    if (danger > 0 && danger <= BOT_PANIC_TICKS && s.hyperCool === 0) {
+      return { ...coast, hyper: true };
+    }
+
+    // The orbit to want. With a rival up, that is a function of *phase*: where
+    // they are round the star relative to where this ship is heading. Behind
+    // them, drop below and gain on them; ahead of them, rise and let them come.
+    // Once the phase is closed, sit a standoff off their track and shoot.
+    const foeShip = world.ships[seat === 0 ? 1 : 0];
+    let wantR = BOT_ORBIT_R;
+    if (foeShip.respawn === 0) {
+      const fr = Math.max(1, Math.sqrt((foeShip.x - STAR_X) ** 2 + (foeShip.y - STAR_Y) ** 2));
+      const theirR = Math.max(BOT_BAND_LO, Math.min(BOT_BAND_HI, fr));
+      const lead =
+        normalizeAngle(
+          Math.atan2(foeShip.y - STAR_Y, foeShip.x - STAR_X) - Math.atan2(ry, rx)
+        ) * spin;
+      // The two seats stand off opposite ways, so neither is waiting for the
+      // other to move first when they arrive at the same piece of sky.
+      const off = seat === 0 ? BOT_STANDOFF : -BOT_STANDOFF;
+      wantR =
+        Math.abs(lead) < BOT_PHASE_CLOSE
+          ? theirR + off
+          : theirR + (lead > 0 ? -BOT_CHASE_GAP : BOT_CHASE_GAP);
+      wantR = Math.max(BOT_BAND_LO, Math.min(BOT_BAND_HI, wantR));
+    }
+
+    // The velocity that orbit wants: circular speed along the tangent, plus a
+    // radial term that walks the radius toward it. Falling in overrides both —
+    // get the nose out and burn everything.
+    const circular = Math.sqrt(MU / r);
+    const closing = Math.max(-95, Math.min(95, (wantR - r) * 1.5));
+    const wantVx = danger > 0 ? tx * circular * 1.15 + ux * 170 : tx * circular + ux * closing;
+    const wantVy = danger > 0 ? ty * circular * 1.15 + uy * 170 : ty * circular + uy * closing;
+    const errX = wantVx - s.vx;
+    const errY = wantVy - s.vy;
+    const err = Math.sqrt(errX * errX + errY * errY);
+    const correcting = err > BOT_BURN_ERR && (danger > 0 || s.fuel > BOT_FUEL_FLOOR);
+
+    // The lead. A torpedo carries the ship's own momentum, so the shot's
+    // relative velocity is the nose at TORPEDO_SPEED and the lead is a
+    // straight-line one; gravity bends it, and that is a miss the bot earns.
+    const foe = world.ships[seat === 0 ? 1 : 0];
+    const relX = wrapDelta(foe.x - s.x, FIELD_W);
+    const relY = wrapDelta(foe.y - s.y, FIELD_H);
+    const range = Math.sqrt(relX * relX + relY * relY);
+    const lead = Math.min(range / TORPEDO_SPEED, TORPEDO_LIFE / 120);
+    const aimX = relX + (foe.vx - s.vx) * lead;
+    const aimY = relY + (foe.vy - s.vy) * lead;
+    const aimAngle = Math.atan2(aimY, aimX);
+
+    // Burning wins the nose when there is a burn; the gun gets it otherwise.
+    const want = correcting ? Math.atan2(errY, errX) : aimAngle;
+    const delta = normalizeAngle(want - s.heading);
+
+    // Would this shot be eaten by the star? Distance from the star to the line
+    // of fire, but only while the star is actually in front and short of the
+    // target — the wrap makes anything beyond that a guess not worth making.
+    const ax = Math.cos(s.heading);
+    const ay = Math.sin(s.heading);
+    const alongStar = (STAR_X - s.x) * ax + (STAR_Y - s.y) * ay;
+    const shaded =
+      alongStar > 0 &&
+      alongStar < range &&
+      Math.abs((STAR_X - s.x) * ay - (STAR_Y - s.y) * ax) < BOT_STAR_SHADOW;
+
+    return {
+      left: delta < -0.03,
+      right: delta > 0.03,
+      thrust: correcting && Math.abs(delta) < 0.3,
+      fire:
+        s.reload === 0 &&
+        foe.respawn === 0 &&
+        foe.invuln === 0 &&
+        !shaded &&
+        Math.abs(normalizeAngle(aimAngle - s.heading)) < BOT_FIRE_CONE,
+      hyper: false,
     };
   },
 
