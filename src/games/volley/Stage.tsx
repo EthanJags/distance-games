@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useRef } from "react";
-import { Eyebrow, Panel, StatusLine } from "@/components/ui";
+import { Eyebrow, Panel, SeatMark, StatusLine } from "@/components/ui";
 import type { Seat, StageProps } from "@/games/types";
 import {
   BALL_R,
@@ -78,16 +78,34 @@ function plaque(ctx: CanvasRenderingContext2D, title: string, sub: string | null
 }
 
 /**
+ * One seat's half of the keyboard, marked with that seat's colour. Hot-seat
+ * only: with two people at one desk the keys are useless unless you can tell
+ * at a glance which set is yours.
+ */
+function ControlHint({ seat, keys }: { seat: Seat; keys: string }) {
+  return (
+    <div className="flex items-center gap-2">
+      <SeatMark seat={seat} />
+      <Eyebrow>{keys}</Eyebrow>
+    </div>
+  );
+}
+
+/**
  * A slime: the flat-bottomed dome, ruled in ink, with one eye pointed across
  * the net. Round is allowed here — it is genuinely a disc, and the arc of the
  * dome is the thing you are aiming with.
+ *
+ * `keys` is the hot-seat case: nobody there is "you", so each slime is captioned
+ * with the keys that drive it instead of wearing the affordance ring.
  */
 function drawSlime(
   ctx: CanvasRenderingContext2D,
   x: number,
   y: number,
   seat: Seat,
-  mine: boolean
+  mine: boolean,
+  keys: string | null
 ) {
   ctx.beginPath();
   ctx.arc(x, y, SLIME_R, Math.PI, Math.PI * 2);
@@ -107,7 +125,12 @@ function drawSlime(
   ctx.strokeStyle = INK;
   ctx.stroke();
 
-  if (mine) {
+  if (keys !== null) {
+    ctx.fillStyle = seatColor(seat);
+    ctx.font = `700 15px ${SANS}`;
+    ctx.textAlign = "center";
+    ctx.fillText(keys, x, Math.max(y - SLIME_R - 20, 28));
+  } else if (mine) {
     // Your slime wears the affordance colour so you never hunt for it.
     ctx.beginPath();
     ctx.arc(x, y, SLIME_R + 7, Math.PI, Math.PI * 2);
@@ -126,6 +149,7 @@ export default function VolleyStage({
   worldRef,
   seat,
   setInput,
+  hotseat = false,
   net,
   presence,
   result,
@@ -133,9 +157,20 @@ export default function VolleyStage({
   const hostRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
 
-  /** This browser's held keys. The only way to play. */
-  const keysRef = useRef({ left: false, right: false, jump: false });
-  const sentRef = useRef({ left: false, right: false, jump: false });
+  /**
+   * Held keys, indexed by control set. The only way to play.
+   *
+   * Online only set 0 is live and it drives this browser's seat, whichever that
+   * is. In hot-seat both are live and the index *is* the seat.
+   */
+  const keysRef = useRef([
+    { left: false, right: false, jump: false },
+    { left: false, right: false, jump: false },
+  ]);
+  const sentRef = useRef([
+    { left: false, right: false, jump: false },
+    { left: false, right: false, jump: false },
+  ]);
 
   /** Props the draw loop needs, mirrored so the loop never has to restart. */
   const viewRef = useRef({ seat, net, presence, result });
@@ -157,13 +192,24 @@ export default function VolleyStage({
     const set = (event: KeyboardEvent, down: boolean) => {
       if (isTyping(event.target)) return;
       if (event.metaKey || event.ctrlKey || event.altKey) return;
+      const keys = keysRef.current;
       const key = event.key;
-      if (key === "ArrowLeft" || key === "a" || key === "A") {
-        keysRef.current.left = down;
+      if (hotseat) {
+        // Two people, one keyboard: the halves must not overlap, so the merged
+        // scheme below splits into WASD for seat 0 and the arrows for seat 1.
+        if (key === "a" || key === "A") keys[0].left = down;
+        else if (key === "d" || key === "D") keys[0].right = down;
+        else if (key === "w" || key === "W" || key === " ") keys[0].jump = down;
+        else if (key === "ArrowLeft") keys[1].left = down;
+        else if (key === "ArrowRight") keys[1].right = down;
+        else if (key === "ArrowUp") keys[1].jump = down;
+        else return;
+      } else if (key === "ArrowLeft" || key === "a" || key === "A") {
+        keys[0].left = down;
       } else if (key === "ArrowRight" || key === "d" || key === "D") {
-        keysRef.current.right = down;
+        keys[0].right = down;
       } else if (key === "ArrowUp" || key === "w" || key === "W" || key === " ") {
-        keysRef.current.jump = down;
+        keys[0].jump = down;
       } else {
         return;
       }
@@ -175,7 +221,10 @@ export default function VolleyStage({
     const onUp = (event: KeyboardEvent) => set(event, false);
     // A lost focus leaves keys stuck down otherwise, and the slime walks off.
     const onBlur = () => {
-      keysRef.current = { left: false, right: false, jump: false };
+      keysRef.current = [
+        { left: false, right: false, jump: false },
+        { left: false, right: false, jump: false },
+      ];
     };
 
     window.addEventListener("keydown", onDown, { passive: false });
@@ -186,7 +235,7 @@ export default function VolleyStage({
       window.removeEventListener("keyup", onUp);
       window.removeEventListener("blur", onBlur);
     };
-  }, []);
+  }, [hotseat]);
 
   // --- the draw loop -------------------------------------------------------
   useEffect(() => {
@@ -196,6 +245,9 @@ export default function VolleyStage({
 
     const ctx = canvas.getContext("2d");
     if (!ctx) return;
+
+    /** Which control sets are live: one browser, one seat — unless hot-seat. */
+    const sets: readonly (0 | 1)[] = hotseat ? [0, 1] : [0];
 
     let cssW = host.clientWidth;
     let cssH = host.clientHeight;
@@ -217,11 +269,16 @@ export default function VolleyStage({
       frame = requestAnimationFrame(render);
 
       // --- input: publish only on a change, not sixty times a second --------
-      const keys = keysRef.current;
-      const sent = sentRef.current;
-      if (keys.left !== sent.left || keys.right !== sent.right || keys.jump !== sent.jump) {
-        sentRef.current = { ...keys };
-        setInput({ ...keys });
+      for (const i of sets) {
+        const keys = keysRef.current[i];
+        const sent = sentRef.current[i];
+        if (keys.left === sent.left && keys.right === sent.right && keys.jump === sent.jump) {
+          continue;
+        }
+        sentRef.current[i] = { ...keys };
+        // Online the seat is implicit — this browser only ever speaks for itself.
+        if (hotseat) setInput({ ...keys }, i);
+        else setInput({ ...keys });
       }
 
       // --- backing store ----------------------------------------------------
@@ -296,12 +353,15 @@ export default function VolleyStage({
         ctx.fillText(`${Math.ceil(left / 60)}s TO PLAY`, FIELD_W / 2, 178);
       }
 
-      // --- net status, small and out of the way -----------------------------
-      ctx.textAlign = "left";
-      ctx.fillStyle = MUTED;
-      ctx.font = `500 14px ${MONO}`;
-      const rtt = view.net.rttMs !== null ? `  ${Math.round(view.net.rttMs)}ms` : "";
-      ctx.fillText(`${view.net.mode}${rtt}`, 18, 30);
+      // --- net status, small and out of the way. Hot-seat has no wire, and a
+      // --- reassuring "p2p 0ms" would be a lie, so it says nothing. ---------
+      if (!hotseat) {
+        ctx.textAlign = "left";
+        ctx.fillStyle = MUTED;
+        ctx.font = `500 14px ${MONO}`;
+        const rtt = view.net.rttMs !== null ? `  ${Math.round(view.net.rttMs)}ms` : "";
+        ctx.fillText(`${view.net.mode}${rtt}`, 18, 30);
+      }
 
       // The ball's mark on the floor — where it lands is the whole question, so
       // it gets a tick. Drawn under the slimes, which is also where it belongs.
@@ -310,7 +370,8 @@ export default function VolleyStage({
 
       // --- slimes -----------------------------------------------------------
       for (const s of [0, 1] as const) {
-        drawSlime(ctx, world.slimes[s].x, world.slimes[s].y, s, s === me);
+        const keys = hotseat ? (s === 0 ? "A D · W" : "← → · ↑") : null;
+        drawSlime(ctx, world.slimes[s].x, world.slimes[s].y, s, s === me, keys);
       }
 
       // --- ball. Round, because it is; yellow, because it's never a player. --
@@ -336,14 +397,18 @@ export default function VolleyStage({
         ctx.fillStyle = MUTED;
         ctx.font = `600 13px ${SANS}`;
         ctx.fillText(
-          world.serveTo === me ? "YOUR SERVE" : "OPPONENT'S SERVE",
+          hotseat
+            ? `PLAYER ${world.serveTo + 1}'S SERVE`
+            : world.serveTo === me
+              ? "YOUR SERVE"
+              : "OPPONENT'S SERVE",
           cx,
           world.ball.y + 114
         );
       }
 
-      // --- overlays ---------------------------------------------------------
-      if (!view.presence[0] || !view.presence[1]) {
+      // --- overlays. Hot-seat never waits: both seats are here from frame one.
+      if (!hotseat && (!view.presence[0] || !view.presence[1])) {
         plaque(ctx, "waiting for opponent", "the court opens when both seats are filled");
       } else {
         // The world knows first; the server's result is the backstop.
@@ -359,8 +424,14 @@ export default function VolleyStage({
         if (winner !== null) {
           plaque(
             ctx,
-            winner === me ? "you win" : "you lose",
-            `${world.scores[me]} – ${world.scores[them]}`
+            hotseat
+              ? `player ${winner + 1} wins`
+              : winner === me
+                ? "you win"
+                : "you lose",
+            hotseat
+              ? `${world.scores[0]} – ${world.scores[1]}`
+              : `${world.scores[me]} – ${world.scores[them]}`
           );
         }
       }
@@ -376,15 +447,19 @@ export default function VolleyStage({
       cancelAnimationFrame(frame);
       observer.disconnect();
     };
-  }, [setInput, worldRef]);
+  }, [hotseat, setInput, worldRef]);
 
-  const status = !opponentPresent
-    ? "Waiting for the other seat"
-    : result.over
-      ? result.winner === seat
-        ? "You took the match"
-        : "Your opponent took the match"
-      : "Don't let it land on your side";
+  const status = hotseat
+    ? result.over
+      ? `Player ${(result.winner ?? 0) + 1} took the match`
+      : "Red plays the left half, blue the right"
+    : !opponentPresent
+      ? "Waiting for the other seat"
+      : result.over
+        ? result.winner === seat
+          ? "You took the match"
+          : "Your opponent took the match"
+        : "Don't let it land on your side";
 
   return (
     <div className="mx-auto w-full max-w-[56rem]">
@@ -396,9 +471,13 @@ export default function VolleyStage({
         >
           <canvas
             ref={canvasRef}
-            aria-label={`Slime volleyball court. You are seat ${seat + 1}, ${
-              seat === 0 ? "red on the left" : "blue on the right"
-            }. Move with the left and right arrow keys and jump with up.`}
+            aria-label={
+              hotseat
+                ? "Slime volleyball court, two players on one keyboard. Red on the left moves with A and D and jumps with W or space; blue on the right moves with the left and right arrow keys and jumps with up."
+                : `Slime volleyball court. You are seat ${seat + 1}, ${
+                    seat === 0 ? "red on the left" : "blue on the right"
+                  }. Move with the left and right arrow keys and jump with up.`
+            }
             role="img"
             className="block h-full w-full"
             style={{ touchAction: "none" }}
@@ -407,8 +486,17 @@ export default function VolleyStage({
       </Panel>
 
       <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
-        <Eyebrow>← → or A / D to move · ↑ W or space to jump</Eyebrow>
-        <Eyebrow>Hit off the shoulder for a flat, fast return</Eyebrow>
+        {hotseat ? (
+          <>
+            <ControlHint seat={0} keys="A / D to move · W or space to jump" />
+            <ControlHint seat={1} keys="← / → to move · ↑ to jump" />
+          </>
+        ) : (
+          <>
+            <Eyebrow>← → or A / D to move · ↑ W or space to jump</Eyebrow>
+            <Eyebrow>Hit off the shoulder for a flat, fast return</Eyebrow>
+          </>
+        )}
       </div>
 
       <div className="mt-2">

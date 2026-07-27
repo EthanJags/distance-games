@@ -42,6 +42,10 @@ const GUIDE_RINGS = [125, 250, 375];
 type Held = { left: boolean; right: boolean; thrust: boolean; fire: boolean; hyper: boolean };
 type View = { scale: number; ox: number; oy: number };
 
+function blankHeld(): Held {
+  return { left: false, right: false, thrust: false, fire: false, hyper: false };
+}
+
 function clock(ticks: number): string {
   const s = Math.max(0, Math.ceil(ticks / 60));
   return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
@@ -51,6 +55,7 @@ export default function SpacewarStage({
   worldRef,
   seat,
   setInput,
+  hotseat,
   net,
   players,
   presence,
@@ -59,54 +64,51 @@ export default function SpacewarStage({
   const wrapRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
 
-  const heldRef = useRef<Held>({
-    left: false,
-    right: false,
-    thrust: false,
-    fire: false,
-    hyper: false,
-  });
+  // One entry per seat. Online only [0] is ever written — this browser is one
+  // ship — but hot-seat drives both from the two halves of the keyboard.
+  const heldRef = useRef<[Held, Held]>([blankHeld(), blankHeld()]);
   const viewRef = useRef<View>({ scale: 1, ox: 0, oy: 0 });
   const resizeRef = useRef(true);
 
   // Chrome the draw loop needs but that changes at React's pace, not 60fps.
-  const hudRef = useRef({ net, players, presence, result });
+  const hudRef = useRef({ net, players, presence, result, hotseat });
   useEffect(() => {
-    hudRef.current = { net, players, presence, result };
+    hudRef.current = { net, players, presence, result, hotseat };
   });
 
   /* ------------------------------- input ------------------------------- */
 
   useEffect(() => {
-    const held = heldRef.current;
+    const [red, blue] = heldRef.current;
 
+    /** Online this browser is one ship, so both clusters fly it. */
     const onKey = (e: KeyboardEvent, down: boolean) => {
       switch (e.code) {
         case "ArrowLeft":
         case "KeyA":
           if (e.code === "ArrowLeft") e.preventDefault();
-          held.left = down;
+          red.left = down;
           break;
         case "ArrowRight":
         case "KeyD":
           if (e.code === "ArrowRight") e.preventDefault();
-          held.right = down;
+          red.right = down;
           break;
         case "ArrowUp":
         case "KeyW":
           if (e.code !== "KeyW") e.preventDefault();
-          held.thrust = down;
+          red.thrust = down;
           break;
         // Space is the trigger, and always preventDefaults — otherwise the page
         // scrolls on every torpedo.
         case "Space":
           e.preventDefault();
-          held.fire = down;
+          red.fire = down;
           break;
         case "KeyH":
         case "ShiftLeft":
         case "ShiftRight":
-          held.hyper = down;
+          red.hyper = down;
           break;
         case "ArrowDown":
           e.preventDefault();
@@ -116,23 +118,75 @@ export default function SpacewarStage({
       }
     };
 
+    /**
+     * Hot-seat: the same two clusters, split down the middle. Red flies with
+     * WASD, blue with the arrows, and neither may reach the other's keys.
+     * Everything bound preventDefaults, so space and the arrows never scroll
+     * the page out from under a duel.
+     */
+    const onSplitKey = (e: KeyboardEvent, down: boolean) => {
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      switch (e.code) {
+        case "KeyA":
+          red.left = down;
+          break;
+        case "KeyD":
+          red.right = down;
+          break;
+        case "KeyW":
+          red.thrust = down;
+          break;
+        case "Space":
+          red.fire = down;
+          break;
+        case "KeyQ":
+        case "ShiftLeft":
+          red.hyper = down;
+          break;
+        case "ArrowLeft":
+          blue.left = down;
+          break;
+        case "ArrowRight":
+          blue.right = down;
+          break;
+        case "ArrowUp":
+          blue.thrust = down;
+          break;
+        case "ShiftRight":
+        case "Slash":
+          blue.fire = down;
+          break;
+        case "Period":
+        case "Comma":
+          blue.hyper = down;
+          break;
+        // Neither retro-thrusts, but both would scroll.
+        case "KeyS":
+        case "ArrowDown":
+          break;
+        default:
+          return;
+      }
+      e.preventDefault();
+    };
+
     const onKeyDown = (e: KeyboardEvent) => {
+      if (hotseat) {
+        onSplitKey(e, true);
+        return;
+      }
       if (e.repeat) {
         if (e.code === "Space" || e.code.startsWith("Arrow")) e.preventDefault();
         return;
       }
       onKey(e, true);
     };
-    const onKeyUp = (e: KeyboardEvent) => onKey(e, false);
+    const onKeyUp = (e: KeyboardEvent) => (hotseat ? onSplitKey(e, false) : onKey(e, false));
 
     // Releasing everything on blur stops a held burn from running the tank dry
     // while the window is in the background.
     const onBlur = () => {
-      held.left = false;
-      held.right = false;
-      held.thrust = false;
-      held.fire = false;
-      held.hyper = false;
+      for (const h of [red, blue]) Object.assign(h, blankHeld());
     };
 
     window.addEventListener("keydown", onKeyDown);
@@ -144,7 +198,7 @@ export default function SpacewarStage({
       window.removeEventListener("keyup", onKeyUp);
       window.removeEventListener("blur", onBlur);
     };
-  }, []);
+  }, [hotseat]);
 
   /* ------------------------------ draw loop ----------------------------- */
 
@@ -264,7 +318,8 @@ export default function SpacewarStage({
         }
         ctx.restore();
 
-        if (idx === seat) {
+        // In hot-seat both hulls are "yours", so the marker would say nothing.
+        if (idx === seat && !hudRef.current.hotseat) {
           // Your hull wears the affordance colour so you never hunt for it.
           ctx.strokeStyle = ACCENT;
           ctx.lineWidth = 2.5;
@@ -301,7 +356,8 @@ export default function SpacewarStage({
         const color = SEAT_COLOR[idx];
         const meta = hudRef.current.players[idx];
         const who = meta ? meta.name.slice(0, 12) : "open seat";
-        const label = `${SEAT_NAME[idx]} · ${who}${idx === seat ? " (you)" : ""}`;
+        const mine = idx === seat && !hudRef.current.hotseat;
+        const label = `${SEAT_NAME[idx]} · ${who}${mine ? " (you)" : ""}`;
 
         text(label.toUpperCase(), edge, 24, INK, 11, right ? "right" : "left");
 
@@ -338,9 +394,12 @@ export default function SpacewarStage({
       }
 
       const { net: n } = hudRef.current;
-      const rtt = n.rttMs === null ? "" : ` · ${Math.round(n.rttMs)} ms`;
       text(clock(MATCH_TICKS - world.tick), FIELD_W / 2, 30, INK, 17, "center", "700");
-      text(`${n.mode}${rtt}`, FIELD_W / 2, 48, MUTED, 11, "center", "500");
+      // Hot-seat has no wire; printing a connection would be printing a fiction.
+      if (!hudRef.current.hotseat) {
+        const rtt = n.rttMs === null ? "" : ` · ${Math.round(n.rttMs)} ms`;
+        text(`${n.mode}${rtt}`, FIELD_W / 2, 48, MUTED, 11, "center", "500");
+      }
     };
 
     const draw = () => {
@@ -420,7 +479,11 @@ export default function SpacewarStage({
         const y = FIELD_H / 2 - h / 2;
         panel(x, y, w, h);
         const title =
-          winner === null ? "MUTUAL LOSS" : winner === seat ? "YOU WIN" : `${SEAT_NAME[winner]} WINS`;
+          winner === null
+            ? "MUTUAL LOSS"
+            : winner === seat && !hud.hotseat
+              ? "YOU WIN"
+              : `${SEAT_NAME[winner]} WINS`;
         text(title, FIELD_W / 2, y + 58, winner === null ? INK : SEAT_COLOR[winner], 30, "center", "700");
         text(
           winner === null ? "Nobody walks out of the well." : "Three hulls down — match over.",
@@ -431,7 +494,8 @@ export default function SpacewarStage({
           "center",
           "500",
         );
-      } else if (!hud.presence[seat === 0 ? 1 : 0]) {
+      } else if (!hud.hotseat && !hud.presence[seat === 0 ? 1 : 0]) {
+        // Nobody to wait for at one keyboard: both seats are here from frame one.
         const w = 380;
         const h = 70;
         const x = (FIELD_W - w) / 2;
@@ -448,14 +512,22 @@ export default function SpacewarStage({
       ctx.lineWidth = 2;
       ctx.strokeRect(ox + 1, oy + 1, FIELD_W * scale - 2, FIELD_H * scale - 2);
 
-      const held = heldRef.current;
-      setInput({
-        left: held.left,
-        right: held.right,
-        thrust: held.thrust,
-        fire: held.fire,
-        hyper: held.hyper,
+      // A fresh object per publish: the match hook keeps the reference and reads
+      // it a tick later, so handing it our mutable held state would leak edits.
+      const snap = (h: Held): SpacewarInput => ({
+        left: h.left,
+        right: h.right,
+        thrust: h.thrust,
+        fire: h.fire,
+        hyper: h.hyper,
       });
+      const [red, blue] = heldRef.current;
+      if (hotseat) {
+        setInput(snap(red), 0);
+        setInput(snap(blue), 1);
+      } else {
+        setInput(snap(red));
+      }
     };
 
     frame = requestAnimationFrame(draw);
@@ -463,17 +535,20 @@ export default function SpacewarStage({
       cancelAnimationFrame(frame);
       observer.disconnect();
     };
-  }, [worldRef, seat, setInput]);
+  }, [worldRef, seat, setInput, hotseat]);
 
   /* -------------------------------- chrome ------------------------------- */
 
-  const opponentHere = presence[seat === 0 ? 1 : 0];
+  // Hot-seat always has both ships crewed, so there is nothing to wait for.
+  const opponentHere = hotseat || presence[seat === 0 ? 1 : 0];
   const status = result.over
     ? result.winner === null
       ? "Both ships lost — the star takes the round."
-      : result.winner === seat
-        ? "The field is yours."
-        : "You're out of hulls."
+      : hotseat
+        ? `${SEAT_NAME[result.winner]} takes the field.`
+        : result.winner === seat
+          ? "The field is yours."
+          : "You're out of hulls."
     : opponentHere
       ? "Three hulls each. Let the star do the aiming."
       : "Waiting for your opponent…";
@@ -483,18 +558,39 @@ export default function SpacewarStage({
     <div className="flex w-full flex-col gap-3">
       <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1">
         <Eyebrow>Orbit</Eyebrow>
-        <span className="text-xs text-[var(--muted)]">
-          ←/→ turn · ↑ thrust · space fires · H hyperspace
-        </span>
+        {hotseat ? (
+          // Two schemes, each in its seat's colour — the only cue for which half
+          // of the keyboard is yours.
+          <span className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-[var(--muted)]">
+            <span>
+              <b className="text-[var(--p0)]">RED</b> A/D turn · W thrust · space fires · Q
+              hyperspace
+            </span>
+            <span>
+              <b className="text-[var(--p1)]">BLUE</b> ←/→ turn · ↑ thrust · ⇧ or / fires · .
+              hyperspace
+            </span>
+          </span>
+        ) : (
+          <span className="text-xs text-[var(--muted)]">
+            ←/→ turn · ↑ thrust · space fires · H hyperspace
+          </span>
+        )}
       </div>
 
       <Panel inset className="p-2">
         <div ref={wrapRef} className="relative aspect-[45/31] max-h-[70vh] w-full">
           <canvas
             ref={canvasRef}
-            aria-label={`Orbit. You are seat ${seat + 1}, ${
-              seat === 0 ? "red, starting left of the star" : "blue, starting right of the star"
-            }. Turn with the left and right arrows, thrust with up, fire with space.`}
+            aria-label={
+              hotseat
+                ? "Orbit, two players at one keyboard. Red turns with A and D, thrusts with W, fires with space and jumps with Q. Blue turns with the left and right arrows, thrusts with up, fires with right shift and jumps with the period key."
+                : `Orbit. You are seat ${seat + 1}, ${
+                    seat === 0
+                      ? "red, starting left of the star"
+                      : "blue, starting right of the star"
+                  }. Turn with the left and right arrows, thrust with up, fire with space.`
+            }
             role="img"
             className="block h-full w-full select-none touch-none"
           />

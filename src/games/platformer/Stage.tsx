@@ -35,10 +35,21 @@ const FONT = 'ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif';
 type Held = { left: boolean; right: boolean; jump: boolean; shoot: boolean };
 type View = { scale: number; ox: number; oy: number };
 
+const noHeld = (): Held => ({ left: false, right: false, jump: false, shoot: false });
+
+/** Fresh object every tick — the input is read later, never aliased. */
+const snapshot = (h: Held): PlatformerInput => ({
+  left: h.left,
+  right: h.right,
+  jump: h.jump,
+  shoot: h.shoot,
+});
+
 export default function PlatformerStage({
   worldRef,
   seat,
   setInput,
+  hotseat = false,
   net,
   players,
   presence,
@@ -47,7 +58,12 @@ export default function PlatformerStage({
   const wrapRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
 
-  const heldRef = useRef<Held>({ left: false, right: false, jump: false, shoot: false });
+  /**
+   * Two control sets, not two seats. Online only set 0 is ever written — both
+   * halves of the keyboard feed the one player sitting here. In hot-seat they
+   * split, and set 1 belongs to blue.
+   */
+  const heldRef = useRef<[Held, Held]>([noHeld(), noHeld()]);
   const viewRef = useRef<View>({ scale: 1, ox: 0, oy: 0 });
   const resizeRef = useRef(true);
 
@@ -61,29 +77,47 @@ export default function PlatformerStage({
 
   useEffect(() => {
     const held = heldRef.current;
+    // Online the arrows are a second name for WASD; in hot-seat they are the
+    // other player's half of the keyboard.
+    const arrows = hotseat ? held[1] : held[0];
 
     const onKey = (e: KeyboardEvent, down: boolean) => {
       switch (e.code) {
         case "ArrowLeft":
+          e.preventDefault();
+          arrows.left = down;
+          break;
         case "KeyA":
-          if (e.code === "ArrowLeft") e.preventDefault();
-          held.left = down;
+          held[0].left = down;
           break;
         case "ArrowRight":
+          e.preventDefault();
+          arrows.right = down;
+          break;
         case "KeyD":
-          if (e.code === "ArrowRight") e.preventDefault();
-          held.right = down;
+          held[0].right = down;
           break;
         case "ArrowUp":
+          e.preventDefault();
+          arrows.jump = down;
+          break;
         case "KeyW":
-          if (e.code !== "KeyW") e.preventDefault();
-          held.jump = down;
+          held[0].jump = down;
           break;
         // Space is the trigger. It always preventDefaults — otherwise the
         // browser scrolls the page on every shot.
         case "Space":
           e.preventDefault();
-          held.shoot = down;
+          held[0].shoot = down;
+          break;
+        // Blue's trigger, and only bound in hot-seat: online it would be a new
+        // key on a control scheme that already works. `/` opens quick-find in
+        // some browsers, so it preventDefaults either way.
+        case "ShiftRight":
+        case "Slash":
+          if (!hotseat) break;
+          e.preventDefault();
+          held[1].shoot = down;
           break;
         case "ArrowDown":
           e.preventDefault();
@@ -105,10 +139,12 @@ export default function PlatformerStage({
     // Releasing every key on blur stops a held direction from sticking when the
     // window loses focus mid-run.
     const onBlur = () => {
-      held.left = false;
-      held.right = false;
-      held.jump = false;
-      held.shoot = false;
+      for (const h of held) {
+        h.left = false;
+        h.right = false;
+        h.jump = false;
+        h.shoot = false;
+      }
     };
 
     window.addEventListener("keydown", onKeyDown);
@@ -120,7 +156,7 @@ export default function PlatformerStage({
       window.removeEventListener("keyup", onKeyUp);
       window.removeEventListener("blur", onBlur);
     };
-  }, []);
+  }, [hotseat]);
 
   /* ------------------------------ draw loop ----------------------------- */
 
@@ -223,7 +259,8 @@ export default function PlatformerStage({
       ctx.lineWidth = 1;
       ctx.strokeRect(px - 0.5, py - 0.5, pipW + 1, 6);
 
-      if (idx === seat) {
+      // In hot-seat both fighters are yours, so nothing is singled out.
+      if (idx === seat && !hotseat) {
         ctx.strokeStyle = INK;
         ctx.lineWidth = 2;
         ctx.strokeRect(f.x - 3, f.y - 3, PLAYER_W + 6, PLAYER_H + 6);
@@ -261,7 +298,7 @@ export default function PlatformerStage({
         const color = SEAT_COLOR[idx];
         const meta = hudRef.current.players[idx];
         const who = meta ? meta.name.slice(0, 12) : "open seat";
-        const label = `${SEAT_NAME[idx]} · ${who}${idx === seat ? " (you)" : ""}`;
+        const label = `${SEAT_NAME[idx]} · ${who}${idx === seat && !hotseat ? " (you)" : ""}`;
 
         text(label.toUpperCase(), right ? 932 : 28, 24, INK, 11, right ? "right" : "left");
 
@@ -288,9 +325,12 @@ export default function PlatformerStage({
         }
       }
 
-      const { net: n } = hudRef.current;
-      const rtt = n.rttMs === null ? "" : ` · ${Math.round(n.rttMs)} ms`;
-      text(`${n.mode}${rtt}`, FIELD_W / 2, 24, MUTED, 11, "center", "500");
+      // Hot-seat has no peer, so there is no connection worth reporting.
+      if (!hotseat) {
+        const { net: n } = hudRef.current;
+        const rtt = n.rttMs === null ? "" : ` · ${Math.round(n.rttMs)} ms`;
+        text(`${n.mode}${rtt}`, FIELD_W / 2, 24, MUTED, 11, "center", "500");
+      }
     };
 
     const draw = () => {
@@ -367,7 +407,11 @@ export default function PlatformerStage({
         const y = 200;
         panel(x, y, w, h);
         const title =
-          winner === null ? "DOUBLE KNOCKOUT" : winner === seat ? "YOU WIN" : `${SEAT_NAME[winner]} WINS`;
+          winner === null
+            ? "DOUBLE KNOCKOUT"
+            : winner === seat && !hotseat
+              ? "YOU WIN"
+              : `${SEAT_NAME[winner]} WINS`;
         text(title, FIELD_W / 2, y + 58, winner === null ? INK : SEAT_COLOR[winner], 30, "center", "700");
         text(
           winner === null ? "Both fighters out of lives." : "Three lives down — match over.",
@@ -378,7 +422,7 @@ export default function PlatformerStage({
           "center",
           "500",
         );
-      } else if (!hud.presence[seat === 0 ? 1 : 0]) {
+      } else if (!hotseat && !hud.presence[seat === 0 ? 1 : 0]) {
         const w = 380;
         const h = 70;
         const x = (FIELD_W - w) / 2;
@@ -396,12 +440,13 @@ export default function PlatformerStage({
       ctx.strokeRect(ox + 1, oy + 1, FIELD_W * scale - 2, FIELD_H * scale - 2);
 
       const held = heldRef.current;
-      setInput({
-        left: held.left,
-        right: held.right,
-        jump: held.jump,
-        shoot: held.shoot,
-      });
+      if (hotseat) {
+        // One keyboard, two seats: each half is published under its own seat.
+        setInput(snapshot(held[0]), 0);
+        setInput(snapshot(held[1]), 1);
+      } else {
+        setInput(snapshot(held[0]));
+      }
     };
 
     frame = requestAnimationFrame(draw);
@@ -409,17 +454,21 @@ export default function PlatformerStage({
       cancelAnimationFrame(frame);
       observer.disconnect();
     };
-  }, [worldRef, seat, setInput]);
+  }, [worldRef, seat, setInput, hotseat]);
 
   /* -------------------------------- chrome ------------------------------- */
 
-  const opponentHere = presence[seat === 0 ? 1 : 0];
+  // In hot-seat both seats are here from the first frame, so there is nobody
+  // to wait for and no "you" to speak to.
+  const opponentHere = hotseat || presence[seat === 0 ? 1 : 0];
   const status = result.over
     ? result.winner === null
       ? "Double knockout — nobody walks away."
-      : result.winner === seat
-        ? "You take the arena."
-        : "You're out of lives."
+      : hotseat
+        ? `${SEAT_NAME[result.winner]} takes the arena.`
+        : result.winner === seat
+          ? "You take the arena."
+          : "You're out of lives."
     : opponentHere
       ? "Three lives each. Take the last one."
       : "Waiting for your opponent…";
@@ -429,9 +478,20 @@ export default function PlatformerStage({
     <div className="flex w-full flex-col gap-3">
       <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1">
         <Eyebrow>Standoff</Eyebrow>
-        <span className="text-xs text-[var(--muted)]">
-          A/D or ←/→ move · W or ↑ jumps · space fires where you face
-        </span>
+        {hotseat ? (
+          <span className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-[var(--muted)]">
+            <span>
+              <b className="text-[var(--p0)]">RED</b> A/D move · W jumps · space fires
+            </span>
+            <span>
+              <b className="text-[var(--p1)]">BLUE</b> ←/→ move · ↑ jumps · right shift (or /) fires
+            </span>
+          </span>
+        ) : (
+          <span className="text-xs text-[var(--muted)]">
+            A/D or ←/→ move · W or ↑ jumps · space fires where you face
+          </span>
+        )}
       </div>
 
       <Panel inset className="p-2">

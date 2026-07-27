@@ -47,6 +47,8 @@ const SANS = 'system-ui, -apple-system, "Segoe UI", sans-serif';
 
 const SEAT_COLOR = [P0, P1] as const;
 const SEAT_NAME = ["RED", "BLUE"] as const;
+/** The plaques are set in lower case, so the seat needs a lower-case name too. */
+const SEAT_WORD = ["red", "blue"] as const;
 
 /** Retina is worth paying for; a 3x phone buffer is not. */
 const MAX_DPR = 2;
@@ -59,19 +61,35 @@ function seatColor(seat: Seat): string {
   return SEAT_COLOR[seat];
 }
 
-function keyToDir(code: string): Dir | null {
+/**
+ * The two clusters are read separately because hot-seat splits them. Online
+ * both steer the one local snake, exactly as they always have; on a shared
+ * keyboard WASD is seat 0's half and the arrows are seat 1's.
+ */
+function wasdToDir(code: string): Dir | null {
   switch (code) {
-    case "ArrowRight":
     case "KeyD":
       return 0;
-    case "ArrowDown":
     case "KeyS":
       return 1;
-    case "ArrowLeft":
     case "KeyA":
       return 2;
-    case "ArrowUp":
     case "KeyW":
+      return 3;
+    default:
+      return null;
+  }
+}
+
+function arrowToDir(code: string): Dir | null {
+  switch (code) {
+    case "ArrowRight":
+      return 0;
+    case "ArrowDown":
+      return 1;
+    case "ArrowLeft":
+      return 2;
+    case "ArrowUp":
       return 3;
     default:
       return null;
@@ -82,6 +100,7 @@ export default function SnakeStage({
   worldRef,
   seat,
   setInput,
+  hotseat,
   net,
   players,
   presence,
@@ -89,14 +108,20 @@ export default function SnakeStage({
 }: StageProps<SnakeWorld, SnakeInput>) {
   const wrapRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const hot = hotseat === true;
 
   /**
-   * Presses waiting to be published. One goes out per frame, so two turns
-   * tapped inside the same frame still land on two different ticks — which is
-   * what lets the engine buffer them instead of seeing only the last one.
+   * Presses waiting to be published, one buffer per seat. One goes out per seat
+   * per frame, so two turns tapped inside the same frame still land on two
+   * different ticks — which is what lets the engine buffer them instead of
+   * seeing only the last one.
+   *
+   * They are indexed by seat rather than shared because in hot-seat both
+   * players type into this same window: a double-tap by red must not consume
+   * the turn blue asked for, and neither may inherit the other's last press.
    */
-  const queueRef = useRef<Dir[]>([]);
-  const sentRef = useRef<Dir | null>(null);
+  const queuesRef = useRef<[Dir[], Dir[]]>([[], []]);
+  const sentRef = useRef<[Dir | null, Dir | null]>([null, null]);
 
   /** Chrome the draw loop needs, mirrored so the loop never has to restart. */
   const hudRef = useRef({ seat, net, players, presence, result });
@@ -119,14 +144,19 @@ export default function SnakeStage({
     const onKeyDown = (event: KeyboardEvent) => {
       if (isTyping(event.target)) return;
       if (event.metaKey || event.ctrlKey || event.altKey) return;
-      const dir = keyToDir(event.code);
+      const wasd = wasdToDir(event.code);
+      const arrow = arrowToDir(event.code);
+      const dir = wasd ?? arrow;
       if (dir === null) return;
       // Only once we know it's a steering key, so the page still scrolls otherwise.
       event.preventDefault();
       if (event.repeat) return;
 
-      const queue = queueRef.current;
-      const last = queue.length > 0 ? queue[queue.length - 1] : sentRef.current;
+      // Online every steering key speaks for this browser's own seat. In
+      // hot-seat the cluster the press came from is what says who asked.
+      const asker: Seat = hot ? (wasd === null ? 1 : 0) : seat;
+      const queue = queuesRef.current[asker];
+      const last = queue.length > 0 ? queue[queue.length - 1] : sentRef.current[asker];
       if (dir === last) return;
       // Three is already more than the engine will buffer; the rest is mashing.
       if (queue.length >= 3) return;
@@ -135,7 +165,7 @@ export default function SnakeStage({
 
     window.addEventListener("keydown", onKeyDown, { passive: false });
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, []);
+  }, [hot, seat]);
 
   /* ------------------------------ draw loop ----------------------------- */
 
@@ -162,8 +192,15 @@ export default function SnakeStage({
     observer.observe(wrap);
 
     let frame = 0;
-    /** The round the published input belongs to. See the reset in `draw`. */
-    let inputRound = -1;
+    /** The round each seat's published input belongs to. See the reset in `draw`. */
+    const inputRound: [number, number] = [-1, -1];
+    /** Seats this browser speaks for: its own online, both on one keyboard. */
+    const driven: readonly Seat[] = hot ? [0, 1] : [seat];
+    /** Online the seat is implicit; in hot-seat every publish must name one. */
+    const publish = (input: SnakeInput, s: Seat) => {
+      if (hot) setInput(input, s);
+      else setInput(input);
+    };
 
     const text = (
       s: string,
@@ -303,7 +340,8 @@ export default function SnakeStage({
         const edge = right ? FIELD_W - 20 : 20;
         const meta = hud.players[s];
         const who = meta ? meta.name.slice(0, 14) : "open seat";
-        const label = `${SEAT_NAME[s]} · ${who}${s === me ? " (you)" : ""}`;
+        // "(you)" is a lie when both players are sitting at this keyboard.
+        const label = `${SEAT_NAME[s]} · ${who}${!hot && s === me ? " (you)" : ""}`;
         text(label.toUpperCase(), edge, 24, INK, 11, right ? "right" : "left");
 
         // Round pips: one square per round needed, filled as they're won.
@@ -321,8 +359,11 @@ export default function SnakeStage({
       }
 
       text(`ROUND ${world.round} · FIRST TO ${WIN_ROUNDS}`, FIELD_W / 2, 24, INK, 12, "center", "700");
-      const rtt = hud.net.rttMs === null ? "" : ` · ${Math.round(hud.net.rttMs)} ms`;
-      text(`${hud.net.mode}${rtt}`, FIELD_W / 2, 42, MUTED, 11, "center", "500", MONO);
+      // Hot-seat has no wire, so there is no honest number to print here.
+      if (!hot) {
+        const rtt = hud.net.rttMs === null ? "" : ` · ${Math.round(hud.net.rttMs)} ms`;
+        text(`${hud.net.mode}${rtt}`, FIELD_W / 2, 42, MUTED, 11, "center", "500", MONO);
+      }
 
       // The round clock: a rule that runs out. Ticks, never wall-clock.
       const left = Math.max(0, 1 - world.roundTick / ROUND_TICKS);
@@ -354,20 +395,24 @@ export default function SnakeStage({
       // --- input -------------------------------------------------------------
       // A fresh round respawns the snake facing a fixed direction, so the
       // direction still published from the last round is withdrawn rather than
-      // left to read as a turn the instant the board opens.
-      const queue = queueRef.current;
-      if (world.round !== inputRound) {
-        inputRound = world.round;
-        queue.length = 0;
-        sentRef.current = null;
-        setInput({ dir: null, round: world.round });
-      } else if (queue.length > 0) {
-        // One buffered turn per frame, so two taps inside a frame still reach
-        // the engine on two different ticks and both get queued.
-        const dir = queue.shift() as Dir;
-        if (dir !== sentRef.current) {
-          sentRef.current = dir;
-          setInput({ dir, round: world.round });
+      // left to read as a turn the instant the board opens. Every seat this
+      // browser drives carries its own stamp, its own buffer and its own last
+      // published turn, so one player's presses never touch the other's.
+      for (const s of driven) {
+        const queue = queuesRef.current[s];
+        if (world.round !== inputRound[s]) {
+          inputRound[s] = world.round;
+          queue.length = 0;
+          sentRef.current[s] = null;
+          publish({ dir: null, round: world.round }, s);
+        } else if (queue.length > 0) {
+          // One buffered turn per frame, so two taps inside a frame still reach
+          // the engine on two different ticks and both get queued.
+          const dir = queue.shift() as Dir;
+          if (dir !== sentRef.current[s]) {
+            sentRef.current[s] = dir;
+            publish({ dir, round: world.round }, s);
+          }
         }
       }
 
@@ -429,13 +474,18 @@ export default function SnakeStage({
       };
 
       // The opponent is drawn first so your own head is never underneath theirs.
+      // In hot-seat neither head is ringed: marking only seat 0's as "yours"
+      // would be wrong for the player sitting on the other half of the keyboard.
       drawSnake(world.snakes[them], them, alpha, false, eating(world.snakes[them]));
-      drawSnake(world.snakes[me], me, alpha, true, eating(world.snakes[me]));
+      drawSnake(world.snakes[me], me, alpha, !hot, eating(world.snakes[me]));
 
       ctx.restore();
 
       // --- overlays ---------------------------------------------------------
-      if (!hud.presence[0] || !hud.presence[1]) {
+      // Hot-seat has both seats filled from the first frame, so there is never
+      // anyone to wait for. Everything else is named by colour rather than
+      // "you", since both players are reading the same screen.
+      if (!hot && (!hud.presence[0] || !hud.presence[1])) {
         plaque("waiting for opponent", "the board opens when both seats are filled", INK);
       } else if (world.over || hud.result.over) {
         // The world knows first; the server's result is the backstop.
@@ -445,14 +495,20 @@ export default function SnakeStage({
             ? hud.result.winner
             : null;
         plaque(
-          winner === null ? "match drawn" : winner === me ? "you win" : "you lose",
+          winner === null
+            ? "match drawn"
+            : hot
+              ? `${SEAT_WORD[winner]} takes the match`
+              : winner === me
+                ? "you win"
+                : "you lose",
           `${world.scores[me]} – ${world.scores[them]}`,
           winner === null ? INK : seatColor(winner)
         );
       } else if (world.intermission > 0) {
         const w = world.lastRoundWinner;
         plaque(
-          w === null ? "head-on" : w === me ? "round won" : "round lost",
+          w === null ? "head-on" : hot ? `${SEAT_WORD[w]} takes the round` : w === me ? "round won" : "round lost",
           `next round in ${Math.ceil(world.intermission / 60)}…  ·  ${world.scores[me]} – ${world.scores[them]}`,
           w === null ? INK : seatColor(w)
         );
@@ -469,7 +525,7 @@ export default function SnakeStage({
       cancelAnimationFrame(frame);
       observer.disconnect();
     };
-  }, [setInput, worldRef]);
+  }, [hot, seat, setInput, worldRef]);
 
   /* -------------------------------- chrome ------------------------------- */
 
@@ -478,18 +534,34 @@ export default function SnakeStage({
     : result.over
       ? result.winner === null
         ? "Match drawn"
-        : result.winner === seat
-          ? "You take the match"
-          : "Your opponent takes the match"
+        : hot
+          ? `${SEAT_NAME[result.winner]} takes the match`
+          : result.winner === seat
+            ? "You take the match"
+            : "Your opponent takes the match"
       : `First to ${WIN_ROUNDS} rounds`;
 
   return (
     <div className="mx-auto w-full max-w-[56rem]">
       <div className="mb-2 flex flex-wrap items-center justify-between gap-x-4 gap-y-1">
         <Eyebrow>Snake Duel</Eyebrow>
-        <span className="text-xs text-[var(--muted)]">
-          ← ↑ → ↓ or W A S D to steer · you can&apos;t turn back on yourself
-        </span>
+        {/* Hot-seat splits the keyboard, so each half is named in its own
+            seat's colour — nobody should have to guess which end is theirs. */}
+        {hot ? (
+          <span className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-[var(--muted)]">
+            <span>
+              <span className="font-semibold text-[var(--p0)]">RED</span> W A S D
+            </span>
+            <span>
+              <span className="font-semibold text-[var(--p1)]">BLUE</span> ← ↑ → ↓
+            </span>
+            <span>neither can turn back on itself</span>
+          </span>
+        ) : (
+          <span className="text-xs text-[var(--muted)]">
+            ← ↑ → ↓ or W A S D to steer · you can&apos;t turn back on yourself
+          </span>
+        )}
       </div>
 
       <Panel className="block-shadow p-2 sm:p-3">
@@ -500,9 +572,13 @@ export default function SnakeStage({
         >
           <canvas
             ref={canvasRef}
-            aria-label={`Snake board, ${COLS} by ${ROWS} cells. You are seat ${seat + 1}, ${
-              seat === 0 ? "red" : "blue"
-            }. Steer with the arrow keys.`}
+            aria-label={
+              hot
+                ? `Snake board, ${COLS} by ${ROWS} cells. Two players on one keyboard: red steers with W, A, S and D, blue steers with the arrow keys.`
+                : `Snake board, ${COLS} by ${ROWS} cells. You are seat ${seat + 1}, ${
+                    seat === 0 ? "red" : "blue"
+                  }. Steer with the arrow keys.`
+            }
             role="img"
             className="block h-full w-full select-none"
             style={{ touchAction: "none" }}

@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useRef } from "react";
-import { Eyebrow, Panel, StatusLine } from "@/components/ui";
+import { Eyebrow, Panel, SeatMark, StatusLine } from "@/components/ui";
 import type { PlayerMeta, Seat, StageProps } from "@/games/types";
 import {
   BALL_R,
@@ -59,6 +59,61 @@ const AREA_DEPTH = 100;
 const AREA_HALF = GOAL_HALF + 46;
 
 type Held = { up: boolean; down: boolean; left: boolean; right: boolean; boost: boolean };
+
+const noKeys = (): Held => ({ up: false, down: false, left: false, right: false, boost: false });
+
+/**
+ * Which half of the keyboard a key belongs to, and what it moves. The side is
+ * an index into the pair of held-key sets; in hot-seat it is also the seat.
+ */
+type Side = 0 | 1;
+type Bind = readonly [Side, keyof Held];
+
+/**
+ * Online this browser drives one car, so it answers to both clusters and to
+ * either case of the letters. Keyed by `event.key`, exactly as it always was.
+ */
+const SOLO_BINDS: Record<string, Bind> = {
+  ArrowUp: [0, "up"],
+  w: [0, "up"],
+  W: [0, "up"],
+  ArrowDown: [0, "down"],
+  s: [0, "down"],
+  S: [0, "down"],
+  ArrowLeft: [0, "left"],
+  a: [0, "left"],
+  A: [0, "left"],
+  ArrowRight: [0, "right"],
+  d: [0, "right"],
+  D: [0, "right"],
+  Shift: [0, "boost"],
+  " ": [0, "boost"],
+};
+
+/**
+ * Hot-seat splits the clusters — WASD is seat 0, the arrows are seat 1 — and
+ * keys on `event.code` instead. Physical position is what two hands actually
+ * share, it survives a shifted letter, and it is the only way to tell the two
+ * Shift keys apart, which matters here: boost is held for seconds at a time
+ * alongside throttle and steer, so each hand needs a boost key under a thumb
+ * or a little finger rather than across the board.
+ */
+const HOTSEAT_BINDS: Record<string, Bind> = {
+  KeyW: [0, "up"],
+  KeyS: [0, "down"],
+  KeyA: [0, "left"],
+  KeyD: [0, "right"],
+  Space: [0, "boost"],
+  ShiftLeft: [0, "boost"],
+  ArrowUp: [1, "up"],
+  ArrowDown: [1, "down"],
+  ArrowLeft: [1, "left"],
+  ArrowRight: [1, "right"],
+  // Both sit under the right hand's little finger while it works the arrows;
+  // Enter is not bound, because reaching it means letting go of a direction.
+  ShiftRight: [1, "boost"],
+  Slash: [1, "boost"],
+};
 
 function seatColor(seat: Seat): string {
   return seat === 0 ? P0 : P1;
@@ -161,14 +216,19 @@ function drawCar(ctx: CanvasRenderingContext2D, car: SoccerCar, seat: Seat, mine
   }
 }
 
-/** A boost meter: the tank you spend to win a fifty-fifty. */
+/**
+ * A boost meter: the tank you spend to win a fifty-fifty.
+ *
+ * `tag` is the suffix on the name — "YOU" online, the seat's key cluster in
+ * hot-seat, and null for a meter nobody at this keyboard is driving.
+ */
 function drawMeter(
   ctx: CanvasRenderingContext2D,
   x: number,
   seat: Seat,
   name: string,
   value: number,
-  mine: boolean
+  tag: string | null
 ) {
   const { w, h, y } = METER;
 
@@ -187,15 +247,16 @@ function drawMeter(
 
   ctx.textBaseline = "alphabetic";
   ctx.textAlign = "left";
-  ctx.fillStyle = mine ? INK : MUTED;
+  ctx.fillStyle = tag !== null ? INK : MUTED;
   ctx.font = `600 12px ${SANS}`;
-  ctx.fillText(mine ? `${name.toUpperCase()} · YOU` : name.toUpperCase(), x, y - 7);
+  ctx.fillText(tag !== null ? `${name.toUpperCase()} · ${tag}` : name.toUpperCase(), x, y - 7);
 }
 
 export default function SoccerStage({
   worldRef,
   seat,
   setInput,
+  hotseat = false,
   net,
   players,
   presence,
@@ -204,27 +265,36 @@ export default function SoccerStage({
   const hostRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
 
-  /** Held keys live in a ref: the draw loop reads them, React never needs to. */
-  const keysRef = useRef<Held>({ up: false, down: false, left: false, right: false, boost: false });
+  /**
+   * One held-key set per side of the keyboard. Online only side 0 is ever
+   * touched; hot-seat drives both. In a ref so nothing here re-renders React,
+   * and so a key held across a re-bind stays held.
+   */
+  const keysRef = useRef<[Held, Held]>([noKeys(), noKeys()]);
 
   /** Props the draw loop needs, mirrored so the loop never has to restart. */
-  const viewRef = useRef({ seat, net, players, presence, result });
+  const viewRef = useRef({ seat, hotseat, net, players, presence, result });
   useEffect(() => {
-    viewRef.current = { seat, net, players, presence, result };
-  }, [seat, net, players, presence, result]);
+    viewRef.current = { seat, hotseat, net, players, presence, result };
+  }, [seat, hotseat, net, players, presence, result]);
 
   const opponentPresent = presence[0] && presence[1];
 
   // --- keyboard ------------------------------------------------------------
   useEffect(() => {
-    const keys = keysRef.current;
+    const held = keysRef.current;
+    const binds = hotseat ? HOTSEAT_BINDS : SOLO_BINDS;
 
-    const publish = () => {
-      setInput({
+    const publish = (side: Side) => {
+      const keys = held[side];
+      const input: SoccerInput = {
         throttle: (keys.up ? 1 : 0) + (keys.down ? -1 : 0),
         steer: (keys.right ? 1 : 0) + (keys.left ? -1 : 0),
         boost: keys.boost,
-      });
+      };
+      // Online a browser only ever speaks for itself, whichever seat it holds.
+      if (hotseat) setInput(input, side);
+      else setInput(input);
     };
 
     const isTyping = (target: EventTarget | null) =>
@@ -234,60 +304,35 @@ export default function SoccerStage({
         target.tagName === "TEXTAREA" ||
         target.tagName === "SELECT");
 
-    /** Arrows and WASD both, and shift or space for boost. */
-    const track = (key: string, down: boolean): boolean => {
-      switch (key) {
-        case "ArrowUp":
-        case "w":
-        case "W":
-          keys.up = down;
-          return true;
-        case "ArrowDown":
-        case "s":
-        case "S":
-          keys.down = down;
-          return true;
-        case "ArrowLeft":
-        case "a":
-        case "A":
-          keys.left = down;
-          return true;
-        case "ArrowRight":
-        case "d":
-        case "D":
-          keys.right = down;
-          return true;
-        case "Shift":
-        case " ":
-          keys.boost = down;
-          return true;
-        default:
-          return false;
-      }
+    const track = (event: KeyboardEvent, down: boolean): Side | null => {
+      const bind = binds[hotseat ? event.code : event.key];
+      if (!bind) return null;
+      held[bind[0]][bind[1]] = down;
+      return bind[0];
     };
 
     const onDown = (event: KeyboardEvent) => {
       if (isTyping(event.target) || event.metaKey || event.ctrlKey) return;
-      if (!track(event.key, true)) return;
+      const side = track(event, true);
+      if (side === null) return;
       // Only once we know it's a driving key, so the page still scrolls otherwise.
       event.preventDefault();
-      publish();
+      publish(side);
     };
 
     const onUp = (event: KeyboardEvent) => {
-      if (!track(event.key, false)) return;
+      const side = track(event, false);
+      if (side === null) return;
       event.preventDefault();
-      publish();
+      publish(side);
     };
 
-    /** An unfocused tab must not leave the throttle pinned open. */
+    /** An unfocused tab must not leave a throttle pinned open. */
     const onBlur = () => {
-      keys.up = false;
-      keys.down = false;
-      keys.left = false;
-      keys.right = false;
-      keys.boost = false;
-      publish();
+      for (const side of hotseat ? ([0, 1] as const) : ([0] as const)) {
+        held[side] = noKeys();
+        publish(side);
+      }
     };
 
     window.addEventListener("keydown", onDown, { passive: false });
@@ -298,7 +343,7 @@ export default function SoccerStage({
       window.removeEventListener("keyup", onUp);
       window.removeEventListener("blur", onBlur);
     };
-  }, [setInput]);
+  }, [hotseat, setInput]);
 
   // --- the draw loop -------------------------------------------------------
   useEffect(() => {
@@ -447,13 +492,16 @@ export default function SoccerStage({
       ctx.fillText(`FIRST TO ${WIN_SCORE} OR THE CLOCK`, CX, 156);
 
       // --- boost meters -----------------------------------------------------
+      // Hot-seat has no "you", so each meter names the keys that fill it.
+      const meterTag = (s: Seat) =>
+        view.hotseat ? (s === 0 ? "W A S D" : "ARROWS") : s === me ? "YOU" : null;
       drawMeter(
         ctx,
         GOAL_LINE_L + METER.inset,
         0,
         shortName(view.players[0], 0),
         world.cars[0].boost,
-        me === 0
+        meterTag(0)
       );
       drawMeter(
         ctx,
@@ -461,19 +509,24 @@ export default function SoccerStage({
         1,
         shortName(view.players[1], 1),
         world.cars[1].boost,
-        me === 1
+        meterTag(1)
       );
 
       // --- net status, small and out of the way -----------------------------
-      ctx.textAlign = "left";
-      ctx.fillStyle = MUTED;
-      ctx.font = `500 13px ${MONO}`;
-      const rtt = view.net.rttMs !== null ? `  ${Math.round(view.net.rttMs)}ms` : "";
-      ctx.fillText(`${view.net.mode}${rtt}`, GOAL_LINE_L + METER.inset, 40);
+      // There is no wire in hot-seat, so there is nothing honest to print.
+      if (!view.hotseat) {
+        ctx.textAlign = "left";
+        ctx.fillStyle = MUTED;
+        ctx.font = `500 13px ${MONO}`;
+        const rtt = view.net.rttMs !== null ? `  ${Math.round(view.net.rttMs)}ms` : "";
+        ctx.fillText(`${view.net.mode}${rtt}`, GOAL_LINE_L + METER.inset, 40);
+      }
 
       // --- cars, then the ball over them so it is never lost -----------------
+      // Hot-seat marks neither: both cars are driven from this keyboard, and
+      // the colours plus the meters already say which is whose.
       drawCar(ctx, world.cars[them], them, false);
-      drawCar(ctx, world.cars[me], me, true);
+      drawCar(ctx, world.cars[me], me, !view.hotseat);
 
       const ball = world.ball;
       ctx.fillStyle = ACCENT;
@@ -507,23 +560,39 @@ export default function SoccerStage({
         ctx.fillText(
           world.lastGoal === null
             ? "KICK-OFF"
-            : world.lastGoal === me
-              ? "YOUR GOAL"
-              : "GOAL AGAINST",
+            : view.hotseat
+              ? world.lastGoal === 0
+                ? "RED GOAL"
+                : "BLUE GOAL"
+              : world.lastGoal === me
+                ? "YOUR GOAL"
+                : "GOAL AGAINST",
           CX,
           CY + 196
         );
       }
 
       // --- overlays ---------------------------------------------------------
-      if (!view.presence[0] || !view.presence[1]) {
+      // Hot-seat fills both seats from the first frame, so it never waits.
+      if (!view.hotseat && (!view.presence[0] || !view.presence[1])) {
         plaque(ctx, "waiting for opponent", "the pitch opens when both seats are filled");
       } else if (view.result.over) {
         const winner = view.result.winner;
+        const title =
+          winner === null
+            ? "full time — level"
+            : view.hotseat
+              ? `${winner === 0 ? "red" : "blue"} takes it`
+              : winner === me
+                ? "you win"
+                : "you lose";
+        // Hot-seat has no "your" score, so it reads left to right: red then blue.
         plaque(
           ctx,
-          winner === null ? "full time — level" : winner === me ? "you win" : "you lose",
-          `${world.scores[me]} – ${world.scores[them]}`
+          title,
+          view.hotseat
+            ? `${world.scores[0]} – ${world.scores[1]}`
+            : `${world.scores[me]} – ${world.scores[them]}`
         );
       }
 
@@ -540,15 +609,27 @@ export default function SoccerStage({
     };
   }, [opponentPresent, worldRef]);
 
-  const status = !opponentPresent
-    ? "Waiting for the other seat"
-    : result.over
+  const status = hotseat
+    ? result.over
       ? result.winner === null
-        ? "Full time — nothing between you"
-        : result.winner === seat
-          ? "You take the derby"
-          : "Your opponent takes the derby"
-      : `First to ${WIN_SCORE}, or whoever leads when the clock runs out`;
+        ? "Full time — nothing between them"
+        : `${result.winner === 0 ? "Red" : "Blue"} takes the derby`
+      : `First to ${WIN_SCORE}, or whoever leads when the clock runs out`
+    : !opponentPresent
+      ? "Waiting for the other seat"
+      : result.over
+        ? result.winner === null
+          ? "Full time — nothing between you"
+          : result.winner === seat
+            ? "You take the derby"
+            : "Your opponent takes the derby"
+        : `First to ${WIN_SCORE}, or whoever leads when the clock runs out`;
+
+  const label = hotseat
+    ? `A two-car football pitch seen from above, both cars on one keyboard. The red car defends the left goal, drives with W A S D and boosts with space or left shift; the blue car defends the right goal, drives with the arrow keys and boosts with right shift or slash. First to ${WIN_SCORE} goals, or whoever leads when the clock runs out.`
+    : `A two-car football pitch seen from above. You are seat ${seat + 1}, the ${
+        seat === 0 ? "red car defending the left goal" : "blue car defending the right goal"
+      }. Drive with the arrow keys or W A S D and hold shift or space to boost. First to ${WIN_SCORE} goals, or whoever leads when the clock runs out.`;
 
   return (
     <div className="mx-auto w-full max-w-[60rem]">
@@ -560,9 +641,7 @@ export default function SoccerStage({
         >
           <canvas
             ref={canvasRef}
-            aria-label={`A two-car football pitch seen from above. You are seat ${seat + 1}, the ${
-              seat === 0 ? "red car defending the left goal" : "blue car defending the right goal"
-            }. Drive with the arrow keys or W A S D and hold shift or space to boost. First to ${WIN_SCORE} goals, or whoever leads when the clock runs out.`}
+            aria-label={label}
             role="img"
             className="block h-full w-full"
             style={{ touchAction: "none" }}
@@ -570,9 +649,24 @@ export default function SoccerStage({
         </div>
       </Panel>
 
-      <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
-        <Eyebrow>↑ W drive · ↓ S reverse · ← → A D steer · Shift or Space boost</Eyebrow>
-        <Eyebrow>Boost wins the fifty-fifty — the meter refills slowly</Eyebrow>
+      {/* Hot-seat trades the flavour line for seat 1's keys: with two people at
+          one keyboard, knowing which half is yours matters more. */}
+      <div className="mt-3 flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
+        {hotseat ? (
+          <>
+            <Eyebrow className="flex items-center gap-2">
+              <SeatMark seat={0} />W S drive · A D steer · Space or L-Shift boost
+            </Eyebrow>
+            <Eyebrow className="flex items-center gap-2">
+              <SeatMark seat={1} />↑ ↓ drive · ← → steer · R-Shift or / boost
+            </Eyebrow>
+          </>
+        ) : (
+          <>
+            <Eyebrow>↑ W drive · ↓ S reverse · ← → A D steer · Shift or Space boost</Eyebrow>
+            <Eyebrow>Boost wins the fifty-fifty — the meter refills slowly</Eyebrow>
+          </>
+        )}
       </div>
 
       <div className="mt-2">

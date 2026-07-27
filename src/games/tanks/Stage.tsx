@@ -56,6 +56,17 @@ type Held = {
   firePointer: boolean;
 };
 
+const noHeld = (): Held => ({
+  fwd: false,
+  back: false,
+  left: false,
+  right: false,
+  aimCcw: false,
+  aimCw: false,
+  fireKey: false,
+  firePointer: false,
+});
+
 /** Pointer position in canvas CSS pixels, converted to field units at draw time. */
 type Pointer = { x: number; y: number } | null;
 
@@ -106,6 +117,7 @@ export default function TanksStage({
   worldRef,
   seat,
   setInput,
+  hotseat = false,
   net,
   players,
   presence,
@@ -114,25 +126,22 @@ export default function TanksStage({
   const hostRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
 
-  const heldRef = useRef<Held>({
-    fwd: false,
-    back: false,
-    left: false,
-    right: false,
-    aimCcw: false,
-    aimCw: false,
-    fireKey: false,
-    firePointer: false,
-  });
+  /**
+   * Two control sets, not two seats. Online only set 0 is ever written — both
+   * halves of the keyboard plus the mouse feed the one player sitting here.
+   * In hot-seat they split, and set 1 belongs to blue.
+   */
+  const heldRef = useRef<[Held, Held]>([noHeld(), noHeld()]);
   const pointerRef = useRef<Pointer>(null);
   /**
-   * Which device last laid the gun. The pointer wins the moment it moves, and
+   * Which device last laid each gun. The pointer wins the moment it moves, and
    * Q/E take it back — so a mouse player never fights a stale keyboard bearing
-   * and a trackpad-less player is never stuck.
+   * and a trackpad-less player is never stuck. Set 1 is keys-only: one mouse
+   * cannot serve two turrets.
    */
-  const aimModeRef = useRef<"none" | "pointer" | "keys">("none");
-  /** The keyboard's own bearing, integrated here rather than in the engine. */
-  const keyAimRef = useRef(0);
+  const aimModeRef = useRef<["none" | "pointer" | "keys", "none" | "keys"]>(["none", "none"]);
+  /** Each keyboard's own bearing, integrated here rather than in the engine. */
+  const keyAimRef = useRef<[number, number]>([0, 0]);
 
   /** Chrome the draw loop needs but that changes at React's pace, not 60fps. */
   const hudRef = useRef({ seat, net, players, presence, result });
@@ -140,7 +149,9 @@ export default function TanksStage({
     hudRef.current = { seat, net, players, presence, result };
   }, [seat, net, players, presence, result]);
 
-  const opponentHere = presence[seat === 0 ? 1 : 0];
+  // In hot-seat both seats are here from the first frame; there is nobody to
+  // wait for.
+  const opponentHere = hotseat || presence[seat === 0 ? 1 : 0];
 
   /* ------------------------------- keyboard ------------------------------- */
 
@@ -154,36 +165,67 @@ export default function TanksStage({
         target.tagName === "TEXTAREA" ||
         target.tagName === "SELECT");
 
+    // Online the arrows are a second name for WASD; in hot-seat they are the
+    // other player's half of the keyboard.
+    const arrows = hotseat ? held[1] : held[0];
+
     const set = (event: KeyboardEvent, down: boolean) => {
       if (isTyping(event.target)) return;
+      // Right shift is blue's trigger, so it can't be treated as a modifier —
+      // but it never sets `shiftKey` on its own keydown anyway.
       if (event.metaKey || event.ctrlKey || event.altKey) return;
       switch (event.code) {
         case "ArrowUp":
+          arrows.fwd = down;
+          break;
         case "KeyW":
-          held.fwd = down;
+          held[0].fwd = down;
           break;
         case "ArrowDown":
+          arrows.back = down;
+          break;
         case "KeyS":
-          held.back = down;
+          held[0].back = down;
           break;
         case "ArrowLeft":
+          arrows.left = down;
+          break;
         case "KeyA":
-          held.left = down;
+          held[0].left = down;
           break;
         case "ArrowRight":
+          arrows.right = down;
+          break;
         case "KeyD":
-          held.right = down;
+          held[0].right = down;
           break;
         case "KeyQ":
-          held.aimCcw = down;
-          if (down) aimModeRef.current = "keys";
+          held[0].aimCcw = down;
+          if (down) aimModeRef.current[0] = "keys";
           break;
         case "KeyE":
-          held.aimCw = down;
-          if (down) aimModeRef.current = "keys";
+          held[0].aimCw = down;
+          if (down) aimModeRef.current[0] = "keys";
           break;
         case "Space":
-          held.fireKey = down;
+          held[0].fireKey = down;
+          break;
+        // Blue's turret and trigger. Bound only in hot-seat: online they would
+        // be new keys on a scheme that already works.
+        case "Comma":
+          if (!hotseat) return;
+          held[1].aimCcw = down;
+          if (down) aimModeRef.current[1] = "keys";
+          break;
+        case "Period":
+          if (!hotseat) return;
+          held[1].aimCw = down;
+          if (down) aimModeRef.current[1] = "keys";
+          break;
+        case "ShiftRight":
+        case "Slash":
+          if (!hotseat) return;
+          held[1].fireKey = down;
           break;
         default:
           return;
@@ -196,7 +238,13 @@ export default function TanksStage({
       // A held key repeats; the state is already set, but the page must still
       // not scroll underneath it.
       if (event.repeat) {
-        if (event.code === "Space" || event.code.startsWith("Arrow")) event.preventDefault();
+        if (
+          event.code === "Space" ||
+          event.code.startsWith("Arrow") ||
+          (hotseat && event.code === "Slash")
+        ) {
+          event.preventDefault();
+        }
         return;
       }
       set(event, true);
@@ -206,14 +254,16 @@ export default function TanksStage({
     // Releasing everything on blur stops a held throttle sticking when the
     // window loses focus mid-drive.
     const onBlur = () => {
-      held.fwd = false;
-      held.back = false;
-      held.left = false;
-      held.right = false;
-      held.aimCcw = false;
-      held.aimCw = false;
-      held.fireKey = false;
-      held.firePointer = false;
+      for (const h of held) {
+        h.fwd = false;
+        h.back = false;
+        h.left = false;
+        h.right = false;
+        h.aimCcw = false;
+        h.aimCw = false;
+        h.fireKey = false;
+        h.firePointer = false;
+      }
     };
 
     window.addEventListener("keydown", onDown, { passive: false });
@@ -224,19 +274,22 @@ export default function TanksStage({
       window.removeEventListener("keyup", onUp);
       window.removeEventListener("blur", onBlur);
     };
-  }, []);
+  }, [hotseat]);
 
   /* -------------------------------- pointer ------------------------------- */
 
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
-    const held = heldRef.current;
+    // One mouse cannot lay two guns, and a cursor that silently drove red's
+    // turret would fight red's own Q/E. Hot-seat is keyboard-only.
+    if (hotseat) return;
+    const held = heldRef.current[0];
 
     const track = (event: PointerEvent) => {
       const rect = canvas.getBoundingClientRect();
       pointerRef.current = { x: event.clientX - rect.left, y: event.clientY - rect.top };
-      aimModeRef.current = "pointer";
+      aimModeRef.current[0] = "pointer";
     };
 
     const onMove = (event: PointerEvent) => track(event);
@@ -268,7 +321,7 @@ export default function TanksStage({
       canvas.removeEventListener("pointercancel", onUp);
       canvas.removeEventListener("pointerleave", onLeave);
     };
-  }, []);
+  }, [hotseat]);
 
   /* ------------------------------- draw loop ------------------------------ */
 
@@ -389,7 +442,7 @@ export default function TanksStage({
         const who = meta ? meta.name.slice(0, 12) : "open seat";
 
         text(
-          `${SEAT_NAME[idx]} · ${who}${idx === me ? " (you)" : ""}`.toUpperCase(),
+          `${SEAT_NAME[idx]} · ${who}${idx === me && !hotseat ? " (you)" : ""}`.toUpperCase(),
           edge,
           26,
           INK,
@@ -426,9 +479,12 @@ export default function TanksStage({
 
       text(clock(MATCH_TICKS - world.tick), FIELD_W / 2, 34, INK, 22, "center", "700", MONO);
 
-      const n = hudRef.current.net;
-      const rtt = n.rttMs === null ? "" : ` · ${Math.round(n.rttMs)} ms`;
-      text(`${n.mode}${rtt}`, FIELD_W / 2, 52, MUTED, 11, "center", "500", MONO);
+      // Hot-seat has no peer, so there is no connection worth reporting.
+      if (!hotseat) {
+        const n = hudRef.current.net;
+        const rtt = n.rttMs === null ? "" : ` · ${Math.round(n.rttMs)} ms`;
+        text(`${n.mode}${rtt}`, FIELD_W / 2, 52, MUTED, 11, "center", "500", MONO);
+      }
     };
 
     const render = (now: number) => {
@@ -457,33 +513,51 @@ export default function TanksStage({
       const oy = (cssH - FIELD_H * scale) / 2;
 
       // --- input ------------------------------------------------------------
-      const held = heldRef.current;
       const pointer = pointerRef.current;
       // The crosshair is recomputed from the live hull position every frame, so
       // the gun keeps tracking the cursor while you drive under it.
       const aimAt =
         pointer === null ? null : { x: (pointer.x - ox) / scale, y: (pointer.y - oy) / scale };
 
-      if (held.aimCcw !== held.aimCw) {
-        if (aimModeRef.current !== "keys") keyAimRef.current = mine.turret;
-        keyAimRef.current = wrap(
-          keyAimRef.current + (held.aimCw ? 1 : -1) * KEY_AIM_SPEED * elapsed
-        );
-        aimModeRef.current = "keys";
-      }
+      /**
+       * Resolve one control set into an absolute bearing. `tank` is the hull
+       * that set drives — the pointer's bearing depends on where it sits, and
+       * the keyboard bearing is seeded from the turret it takes over.
+       */
+      const layGun = (i: 0 | 1, held: Held, tank: Tank): number | null => {
+        if (held.aimCcw !== held.aimCw) {
+          if (aimModeRef.current[i] !== "keys") keyAimRef.current[i] = tank.turret;
+          keyAimRef.current[i] = wrap(
+            keyAimRef.current[i] + (held.aimCw ? 1 : -1) * KEY_AIM_SPEED * elapsed
+          );
+          aimModeRef.current[i] = "keys";
+        }
+        if (aimModeRef.current[i] === "keys") return keyAimRef.current[i];
+        // Only set 0 ever reaches the pointer; set 1 has no mouse to consult.
+        if (i === 0 && aimModeRef.current[0] === "pointer" && aimAt !== null) {
+          return Math.atan2(aimAt.y - tank.y, aimAt.x - tank.x);
+        }
+        return null;
+      };
 
-      let aim: number | null = null;
-      if (aimModeRef.current === "keys") aim = keyAimRef.current;
-      else if (aimModeRef.current === "pointer" && aimAt !== null) {
-        aim = Math.atan2(aimAt.y - mine.y, aimAt.x - mine.x);
-      }
-
-      setInput({
+      const commit = (held: Held, aim: number | null): TanksInput => ({
         turn: (held.right ? 1 : 0) - (held.left ? 1 : 0),
         drive: (held.fwd ? 1 : 0) - (held.back ? 1 : 0),
         aim,
         fire: held.fireKey || held.firePointer,
       });
+
+      // Set 0 drives `mine` in both modes — hot-seat sits in seat 0.
+      const aim = layGun(0, heldRef.current[0], mine);
+      let aim1: number | null = null;
+      if (hotseat) {
+        // One keyboard, two seats: each half is published under its own seat.
+        aim1 = layGun(1, heldRef.current[1], world.tanks[1]);
+        setInput(commit(heldRef.current[0], aim), 0);
+        setInput(commit(heldRef.current[1], aim1), 1);
+      } else {
+        setInput(commit(heldRef.current[0], aim));
+      }
 
       // --- frame ------------------------------------------------------------
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
@@ -530,18 +604,25 @@ export default function TanksStage({
       // Aim ray: a short dashed reach from your own muzzle. Deliberately stops
       // well short of the wall — it shows where the barrel points, not where
       // the shell ends up. Working that out is the game.
-      if (mine.respawn === 0 && aim !== null) {
-        const dx = Math.cos(mine.turret);
-        const dy = Math.sin(mine.turret);
-        ctx.strokeStyle = ACCENT;
+      //
+      // In hot-seat both rays are drawn, in seat colour rather than the
+      // affordance colour: both guns are "yours", so only the colour separates
+      // them.
+      const aimRay = (t: Tank, color: string) => {
+        if (t.respawn !== 0) return;
+        const dx = Math.cos(t.turret);
+        const dy = Math.sin(t.turret);
+        ctx.strokeStyle = color;
         ctx.lineWidth = 2;
         ctx.setLineDash([8, 8]);
         ctx.beginPath();
-        ctx.moveTo(mine.x + dx * 30, mine.y + dy * 30);
-        ctx.lineTo(mine.x + dx * 120, mine.y + dy * 120);
+        ctx.moveTo(t.x + dx * 30, t.y + dy * 30);
+        ctx.lineTo(t.x + dx * 120, t.y + dy * 120);
         ctx.stroke();
         ctx.setLineDash([]);
-      }
+      };
+      if (aim !== null) aimRay(mine, hotseat ? SEAT_COLOR[0] : ACCENT);
+      if (hotseat && aim1 !== null) aimRay(world.tanks[1], SEAT_COLOR[1]);
 
       // Shells. A shell that has bounced is outlined in the affordance colour:
       // it can now kill anyone, including the tank that fired it.
@@ -568,11 +649,11 @@ export default function TanksStage({
         const idx: PlayerIndex = i === 0 ? 0 : 1;
         const t = world.tanks[idx];
         if (t.respawn > 0) drawDown(t, idx);
-        else drawTank(t, idx, world.tick, idx === me);
+        else drawTank(t, idx, world.tick, idx === me && !hotseat);
       }
 
       // Crosshair, last so nothing draws over it.
-      if (aimModeRef.current === "pointer" && aimAt !== null) {
+      if (aimModeRef.current[0] === "pointer" && aimAt !== null) {
         ctx.strokeStyle = ACCENT;
         ctx.lineWidth = 2;
         ctx.strokeRect(aimAt.x - 9, aimAt.y - 9, 18, 18);
@@ -592,7 +673,7 @@ export default function TanksStage({
 
       // --- overlays ---------------------------------------------------------
       const hud = hudRef.current;
-      if (!hud.presence[0] || !hud.presence[1]) {
+      if (!hotseat && (!hud.presence[0] || !hud.presence[1])) {
         plaque(ctx, "waiting for opponent", "the arena opens when both seats are filled", ACCENT);
       } else {
         // The world knows first; the server's result is the backstop.
@@ -604,7 +685,13 @@ export default function TanksStage({
         if (world.over || hud.result.over) {
           plaque(
             ctx,
-            winner === null ? "a draw" : winner === me ? "you win" : "you lose",
+            winner === null
+              ? "a draw"
+              : hotseat
+                ? `${SEAT_NAME[winner].toLowerCase()} wins`
+                : winner === me
+                  ? "you win"
+                  : "you lose",
             winner === null
               ? "both hulls burning"
               : `${world.tanks[me].lives} – ${world.tanks[me === 0 ? 1 : 0].lives} hulls left`,
@@ -626,7 +713,7 @@ export default function TanksStage({
       cancelAnimationFrame(frame);
       observer.disconnect();
     };
-  }, [setInput, worldRef]);
+  }, [setInput, worldRef, hotseat]);
 
   /* -------------------------------- chrome -------------------------------- */
 
@@ -635,18 +722,32 @@ export default function TanksStage({
     : result.over
       ? result.winner === null
         ? "Both hulls burning — a draw."
-        : result.winner === seat
-          ? "The arena is yours."
-          : "You're out of hulls."
+        : hotseat
+          ? `The arena belongs to ${SEAT_NAME[result.winner].toLowerCase()}.`
+          : result.winner === seat
+            ? "The arena is yours."
+            : "You're out of hulls."
       : "Three hulls each. Shells bounce twice — including back into you.";
 
   return (
     <div className="mx-auto flex w-full max-w-[60rem] flex-col gap-3">
       <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1">
         <Eyebrow>Tanks</Eyebrow>
-        <span className="text-xs text-[var(--muted)]">
-          W/S drive · A/D turn the hull · mouse aims, click or space fires · Q/E turn the turret
-        </span>
+        {hotseat ? (
+          <span className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-[var(--muted)]">
+            <span>
+              <b className="text-[var(--p0)]">RED</b> W/S drive · A/D hull · Q/E turret · space fires
+            </span>
+            <span>
+              <b className="text-[var(--p1)]">BLUE</b> ↑/↓ drive · ←/→ hull · ,/. turret · right
+              shift (or /) fires
+            </span>
+          </span>
+        ) : (
+          <span className="text-xs text-[var(--muted)]">
+            W/S drive · A/D turn the hull · mouse aims, click or space fires · Q/E turn the turret
+          </span>
+        )}
       </div>
 
       <Panel inset className="p-2">
@@ -657,11 +758,16 @@ export default function TanksStage({
         >
           <canvas
             ref={canvasRef}
-            aria-label={`Tank arena. You are seat ${seat + 1}, ${
-              seat === 0 ? "red on the left" : "blue on the right"
-            }. W and S drive, A and D turn the hull, Q and E turn the turret, space fires.`}
+            aria-label={
+              hotseat
+                ? "Tank arena, two players on one keyboard. Red drives with W and S, turns the hull with A and D, turns the turret with Q and E, and fires with space. Blue drives with the up and down arrows, turns the hull with left and right, turns the turret with comma and period, and fires with right shift."
+                : `Tank arena. You are seat ${seat + 1}, ${
+                    seat === 0 ? "red on the left" : "blue on the right"
+                  }. W and S drive, A and D turn the hull, Q and E turn the turret, space fires.`
+            }
             role="img"
-            className="block h-full w-full cursor-crosshair select-none"
+            // The cursor only means something when it lays the gun.
+            className={`block h-full w-full select-none${hotseat ? "" : " cursor-crosshair"}`}
             style={{ touchAction: "none" }}
           />
         </div>

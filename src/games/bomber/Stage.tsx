@@ -53,10 +53,15 @@ const MAX_DPR = 2;
 
 type Held = { up: boolean; down: boolean; left: boolean; right: boolean; drop: boolean };
 
+function noKeys(): Held {
+  return { up: false, down: false, left: false, right: false, drop: false };
+}
+
 export default function BomberStage({
   worldRef,
   seat,
   setInput,
+  hotseat,
   net,
   players,
   presence,
@@ -64,8 +69,15 @@ export default function BomberStage({
 }: StageProps<BomberWorld, BomberInput>) {
   const wrapRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const hot = hotseat === true;
 
-  const heldRef = useRef<Held>({ up: false, down: false, left: false, right: false, drop: false });
+  /**
+   * Keys down right now, one set per seat. Online only slot 0 is ever written
+   * — both clusters drive the single local bomber, as they always have — and
+   * it's published without a seat. In hot-seat the keyboard is split in two and
+   * each slot is published against the seat it belongs to.
+   */
+  const heldRef = useRef<[Held, Held]>([noKeys(), noKeys()]);
   const resizeRef = useRef(true);
 
   /** Chrome the draw loop needs but that changes at React's pace, not 60fps. */
@@ -78,6 +90,13 @@ export default function BomberStage({
 
   useEffect(() => {
     const held = heldRef.current;
+    // WASD and space are seat 0's half of the keyboard; the arrows and right
+    // shift are seat 1's. Online there is no second player, so both clusters
+    // land in the same slot and the split never happens.
+    const wasd = held[0];
+    const arrows = hot ? held[1] : held[0];
+    /** Seat 1's drop key. Bound only in hot-seat — online it isn't a game key. */
+    const isDropRight = (code: string) => hot && (code === "ShiftRight" || code === "Slash");
 
     const isTyping = (target: EventTarget | null) =>
       target instanceof HTMLElement &&
@@ -90,27 +109,39 @@ export default function BomberStage({
       if (isTyping(e.target)) return;
       if (e.metaKey || e.ctrlKey || e.altKey) return;
       switch (e.code) {
-        case "ArrowUp":
         case "KeyW":
-          held.up = down;
+          wasd.up = down;
           break;
-        case "ArrowDown":
         case "KeyS":
-          held.down = down;
+          wasd.down = down;
           break;
-        case "ArrowLeft":
         case "KeyA":
-          held.left = down;
+          wasd.left = down;
           break;
-        case "ArrowRight":
         case "KeyD":
-          held.right = down;
+          wasd.right = down;
           break;
         case "Space":
-          held.drop = down;
+          wasd.drop = down;
+          break;
+        case "ArrowUp":
+          arrows.up = down;
+          break;
+        case "ArrowDown":
+          arrows.down = down;
+          break;
+        case "ArrowLeft":
+          arrows.left = down;
+          break;
+        case "ArrowRight":
+          arrows.right = down;
           break;
         default:
-          return;
+          // `/` would otherwise open the browser's quick-find, so it is claimed
+          // here rather than left to fall through.
+          if (!isDropRight(e.code)) return;
+          arrows.drop = down;
+          break;
       }
       // Only once we know it's ours, so the page still scrolls otherwise.
       e.preventDefault();
@@ -119,7 +150,9 @@ export default function BomberStage({
     const onKeyDown = (e: KeyboardEvent) => {
       // Auto-repeat would re-fire the drop edge; swallow it but keep the scroll off.
       if (e.repeat) {
-        if (e.code === "Space" || e.code.startsWith("Arrow")) e.preventDefault();
+        if (e.code === "Space" || e.code.startsWith("Arrow") || isDropRight(e.code)) {
+          e.preventDefault();
+        }
         return;
       }
       onKey(e, true);
@@ -127,12 +160,15 @@ export default function BomberStage({
     const onKeyUp = (e: KeyboardEvent) => onKey(e, false);
 
     // Releasing everything on blur stops a held direction sticking mid-run.
+    // Cleared in place, not replaced: the two clusters above hold references.
     const onBlur = () => {
-      held.up = false;
-      held.down = false;
-      held.left = false;
-      held.right = false;
-      held.drop = false;
+      for (const set of held) {
+        set.up = false;
+        set.down = false;
+        set.left = false;
+        set.right = false;
+        set.drop = false;
+      }
     };
 
     window.addEventListener("keydown", onKeyDown, { passive: false });
@@ -143,7 +179,7 @@ export default function BomberStage({
       window.removeEventListener("keyup", onKeyUp);
       window.removeEventListener("blur", onBlur);
     };
-  }, []);
+  }, [hot]);
 
   /* ------------------------------ draw loop ----------------------------- */
 
@@ -258,8 +294,9 @@ export default function BomberStage({
         const color = SEAT_COLOR[s];
         const meta = hudRef.current.players[s];
         const who = meta ? meta.name.slice(0, 10) : "open seat";
+        // "(you)" is a lie when both players are sitting at this keyboard.
         text(
-          `${SEAT_NAME[s]} · ${who}${s === seat ? " (you)" : ""}`.toUpperCase(),
+          `${SEAT_NAME[s]} · ${who}${!hot && s === seat ? " (you)" : ""}`.toUpperCase(),
           edge,
           22,
           color,
@@ -317,9 +354,12 @@ export default function BomberStage({
         );
       }
 
-      const n = hudRef.current.net;
-      const rtt = n.rttMs === null ? "" : ` · ${Math.round(n.rttMs)} ms`;
-      text(`${n.mode}${rtt}`, FIELD_W / 2, 58, MUTED, 11, "center", "500", MONO);
+      // Hot-seat has no wire, so there is no honest number to print here.
+      if (!hot) {
+        const n = hudRef.current.net;
+        const rtt = n.rttMs === null ? "" : ` · ${Math.round(n.rttMs)} ms`;
+        text(`${n.mode}${rtt}`, FIELD_W / 2, 58, MUTED, 11, "center", "500", MONO);
+      }
     };
 
     /* ------------------------------- arena -------------------------------- */
@@ -454,7 +494,9 @@ export default function BomberStage({
         ctx.fillRect(px, py, 6, 6);
       }
 
-      if (s === seat) {
+      // The "you are here" chevron only means something when one of the two is
+      // yours; in hot-seat both are, and the seat colours already say which.
+      if (!hot && s === seat) {
         ctx.fillStyle = ACCENT;
         ctx.beginPath();
         ctx.moveTo(b.x - 7, y - 14);
@@ -526,7 +568,8 @@ export default function BomberStage({
       ctx.restore();
 
       // --- overlays ---------------------------------------------------------
-      if (!hud.presence[0] || !hud.presence[1]) {
+      // Hot-seat fills both seats from the first frame; nobody is being waited on.
+      if (!hot && (!hud.presence[0] || !hud.presence[1])) {
         const w = 440;
         const h = 118;
         const x = (FIELD_W - w) / 2;
@@ -551,7 +594,11 @@ export default function BomberStage({
         ctx.fillRect(0, HUD_H, FIELD_W, ARENA_H);
         panel(x, y, w, h);
         const title =
-          winner === null ? "DOUBLE KNOCKOUT" : winner === seat ? "YOU WIN" : `${SEAT_NAME[winner]} WINS`;
+          winner === null
+            ? "DOUBLE KNOCKOUT"
+            : !hot && winner === seat
+              ? "YOU WIN"
+              : `${SEAT_NAME[winner]} WINS`;
         text(title, FIELD_W / 2, y + 62, winner === null ? INK : SEAT_COLOR[winner], 30, "center", "700");
         text(
           winner === null ? "The same blast took you both." : "Three lives down — match over.",
@@ -571,14 +618,15 @@ export default function BomberStage({
       ctx.lineWidth = 3;
       ctx.strokeRect(ox + 1.5, oy + 1.5, FIELD_W * scale - 3, FIELD_H * scale - 3);
 
+      // Published as a fresh object each frame; the held sets are mutable and
+      // handing one over would let a later keypress rewrite an input already sent.
       const held = heldRef.current;
-      setInput({
-        up: held.up,
-        down: held.down,
-        left: held.left,
-        right: held.right,
-        drop: held.drop,
-      });
+      if (hot) {
+        setInput({ ...held[0] }, 0);
+        setInput({ ...held[1] }, 1);
+      } else {
+        setInput({ ...held[0] });
+      }
     };
 
     frame = requestAnimationFrame(draw);
@@ -586,7 +634,7 @@ export default function BomberStage({
       cancelAnimationFrame(frame);
       observer.disconnect();
     };
-  }, [worldRef, seat, setInput]);
+  }, [worldRef, seat, setInput, hot]);
 
   /* -------------------------------- chrome ------------------------------- */
 
@@ -594,9 +642,11 @@ export default function BomberStage({
   const status = result.over
     ? result.winner === null
       ? "Caught in the same blast — a draw."
-      : result.winner === seat
-        ? "The maze is yours."
-        : "You're out of lives."
+      : hot
+        ? `The maze belongs to ${result.winner === 0 ? "red" : "blue"}.`
+        : result.winner === seat
+          ? "The maze is yours."
+          : "You're out of lives."
     : opponentHere
       ? "Three lives each. Mind your own fuse."
       : "Waiting for your opponent…";
@@ -606,9 +656,22 @@ export default function BomberStage({
     <div className="flex w-full flex-col gap-3">
       <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1">
         <Eyebrow>Fuse</Eyebrow>
-        <span className="text-xs text-[var(--muted)]">
-          WASD or arrows move · space drops a bomb · blasts kill whoever laid them
-        </span>
+        {/* Hot-seat splits the keyboard, so each half is named in its own
+            seat's colour — nobody should have to guess which end is theirs. */}
+        {hot ? (
+          <span className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-[var(--muted)]">
+            <span>
+              <span className="font-semibold text-[var(--p0)]">RED</span> W A S D · space drops
+            </span>
+            <span>
+              <span className="font-semibold text-[var(--p1)]">BLUE</span> ← ↑ → ↓ · right shift drops
+            </span>
+          </span>
+        ) : (
+          <span className="text-xs text-[var(--muted)]">
+            WASD or arrows move · space drops a bomb · blasts kill whoever laid them
+          </span>
+        )}
       </div>
 
       <Panel inset className="p-2">
@@ -620,9 +683,13 @@ export default function BomberStage({
           <canvas
             ref={canvasRef}
             role="img"
-            aria-label={`Bomberman maze. You are seat ${seat + 1}, ${
-              seat === 0 ? "red in the top-left corner" : "blue in the bottom-right corner"
-            }. Move with the arrow keys or WASD and press space to drop a bomb.`}
+            aria-label={
+              hot
+                ? "Bomberman maze. Two players on one keyboard: red, top-left, moves with W, A, S and D and drops a bomb with space; blue, bottom-right, moves with the arrow keys and drops a bomb with right shift."
+                : `Bomberman maze. You are seat ${seat + 1}, ${
+                    seat === 0 ? "red in the top-left corner" : "blue in the bottom-right corner"
+                  }. Move with the arrow keys or WASD and press space to drop a bomb.`
+            }
             className="block h-full w-full select-none touch-none"
           />
         </div>

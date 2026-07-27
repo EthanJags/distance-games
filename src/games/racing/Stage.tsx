@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useRef } from "react";
-import { Eyebrow, Panel, StatusLine } from "@/components/ui";
+import { Eyebrow, Panel, SeatMark, StatusLine } from "@/components/ui";
 import type { PlayerMeta, Seat, StageProps } from "@/games/types";
 import {
   CAR_LENGTH,
@@ -52,6 +52,57 @@ const MAX_DPR = 2;
 const HUD = { x: 260, y: 264, w: 440, h: 132 };
 
 type Held = { up: boolean; down: boolean; left: boolean; right: boolean; brake: boolean };
+
+const noKeys = (): Held => ({ up: false, down: false, left: false, right: false, brake: false });
+
+/**
+ * Which half of the keyboard a key belongs to, and what it moves. The side is
+ * an index into the pair of held-key sets; in hot-seat it is also the seat.
+ */
+type Side = 0 | 1;
+type Bind = readonly [Side, keyof Held];
+
+/**
+ * Online this browser drives one car, so it answers to both clusters and to
+ * either case of the letters. Keyed by `event.key`, exactly as it always was.
+ */
+const SOLO_BINDS: Record<string, Bind> = {
+  ArrowUp: [0, "up"],
+  w: [0, "up"],
+  W: [0, "up"],
+  ArrowDown: [0, "down"],
+  s: [0, "down"],
+  S: [0, "down"],
+  ArrowLeft: [0, "left"],
+  a: [0, "left"],
+  A: [0, "left"],
+  ArrowRight: [0, "right"],
+  d: [0, "right"],
+  D: [0, "right"],
+  " ": [0, "brake"],
+};
+
+/**
+ * Hot-seat splits the clusters — WASD is seat 0, the arrows are seat 1 — and
+ * keys on `event.code` instead. Physical position is what two hands actually
+ * share, it survives a shifted letter (Left Shift is a handbrake here), and it
+ * is the only way to tell the two Shift keys apart.
+ */
+const HOTSEAT_BINDS: Record<string, Bind> = {
+  KeyW: [0, "up"],
+  KeyS: [0, "down"],
+  KeyA: [0, "left"],
+  KeyD: [0, "right"],
+  Space: [0, "brake"],
+  ShiftLeft: [0, "brake"],
+  ArrowUp: [1, "up"],
+  ArrowDown: [1, "down"],
+  ArrowLeft: [1, "left"],
+  ArrowRight: [1, "right"],
+  // Not Enter: the right hand is on the arrows, and Enter is a reach from there.
+  ShiftRight: [1, "brake"],
+  Slash: [1, "brake"],
+};
 
 function seatColor(seat: Seat): string {
   return seat === 0 ? P0 : P1;
@@ -143,6 +194,7 @@ export default function RacingStage({
   worldRef,
   seat,
   setInput,
+  hotseat = false,
   net,
   players,
   presence,
@@ -151,27 +203,36 @@ export default function RacingStage({
   const hostRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
 
-  /** Held keys live in a ref: the draw loop reads them, React never needs to. */
-  const keysRef = useRef<Held>({ up: false, down: false, left: false, right: false, brake: false });
+  /**
+   * One held-key set per side of the keyboard. Online only side 0 is ever
+   * touched; hot-seat drives both. In a ref so nothing here re-renders React,
+   * and so a key held across a re-bind stays held.
+   */
+  const keysRef = useRef<[Held, Held]>([noKeys(), noKeys()]);
 
   /** Props the draw loop needs, mirrored so the loop never has to restart. */
-  const viewRef = useRef({ seat, net, players, presence, result });
+  const viewRef = useRef({ seat, hotseat, net, players, presence, result });
   useEffect(() => {
-    viewRef.current = { seat, net, players, presence, result };
-  }, [seat, net, players, presence, result]);
+    viewRef.current = { seat, hotseat, net, players, presence, result };
+  }, [seat, hotseat, net, players, presence, result]);
 
   const opponentPresent = presence[0] && presence[1];
 
   // --- keyboard ------------------------------------------------------------
   useEffect(() => {
-    const keys = keysRef.current;
+    const held = keysRef.current;
+    const binds = hotseat ? HOTSEAT_BINDS : SOLO_BINDS;
 
-    const publish = () => {
-      setInput({
+    const publish = (side: Side) => {
+      const keys = held[side];
+      const input: RacingInput = {
         throttle: (keys.up ? 1 : 0) + (keys.down ? -1 : 0),
         steer: (keys.right ? 1 : 0) + (keys.left ? -1 : 0),
         brake: keys.brake,
-      });
+      };
+      // Online a browser only ever speaks for itself, whichever seat it holds.
+      if (hotseat) setInput(input, side);
+      else setInput(input);
     };
 
     const isTyping = (target: EventTarget | null) =>
@@ -181,59 +242,35 @@ export default function RacingStage({
         target.tagName === "TEXTAREA" ||
         target.tagName === "SELECT");
 
-    /** Arrows and WASD both, and space for the handbrake. */
-    const track = (key: string, down: boolean): boolean => {
-      switch (key) {
-        case "ArrowUp":
-        case "w":
-        case "W":
-          keys.up = down;
-          return true;
-        case "ArrowDown":
-        case "s":
-        case "S":
-          keys.down = down;
-          return true;
-        case "ArrowLeft":
-        case "a":
-        case "A":
-          keys.left = down;
-          return true;
-        case "ArrowRight":
-        case "d":
-        case "D":
-          keys.right = down;
-          return true;
-        case " ":
-          keys.brake = down;
-          return true;
-        default:
-          return false;
-      }
+    const track = (event: KeyboardEvent, down: boolean): Side | null => {
+      const bind = binds[hotseat ? event.code : event.key];
+      if (!bind) return null;
+      held[bind[0]][bind[1]] = down;
+      return bind[0];
     };
 
     const onDown = (event: KeyboardEvent) => {
       if (isTyping(event.target) || event.metaKey || event.ctrlKey) return;
-      if (!track(event.key, true)) return;
+      const side = track(event, true);
+      if (side === null) return;
       // Only once we know it's a driving key, so the page still scrolls otherwise.
       event.preventDefault();
-      publish();
+      publish(side);
     };
 
     const onUp = (event: KeyboardEvent) => {
-      if (!track(event.key, false)) return;
+      const side = track(event, false);
+      if (side === null) return;
       event.preventDefault();
-      publish();
+      publish(side);
     };
 
-    /** An unfocused tab must not leave the throttle pinned open. */
+    /** An unfocused tab must not leave a throttle pinned open. */
     const onBlur = () => {
-      keys.up = false;
-      keys.down = false;
-      keys.left = false;
-      keys.right = false;
-      keys.brake = false;
-      publish();
+      for (const side of hotseat ? ([0, 1] as const) : ([0] as const)) {
+        held[side] = noKeys();
+        publish(side);
+      }
     };
 
     window.addEventListener("keydown", onDown, { passive: false });
@@ -244,7 +281,7 @@ export default function RacingStage({
       window.removeEventListener("keyup", onUp);
       window.removeEventListener("blur", onBlur);
     };
-  }, [setInput]);
+  }, [hotseat, setInput]);
 
   // --- the draw loop -------------------------------------------------------
   useEffect(() => {
@@ -402,10 +439,13 @@ export default function RacingStage({
           ctx.fillStyle = INK;
           ctx.font = `600 19px ${SANS}`;
           ctx.fillText(shortName(view.players[s], s), HUD.x + 44, rowY + 26);
-          if (s === me) {
+          // Hot-seat has no "you" — the useful thing to say is which half of
+          // the keyboard this row answers to.
+          const tag = view.hotseat ? (s === 0 ? "W A S D" : "ARROWS") : s === me ? "YOU" : null;
+          if (tag !== null) {
             ctx.fillStyle = MUTED;
             ctx.font = `500 13px ${SANS}`;
-            ctx.fillText("YOU", HUD.x + 44, rowY + 42);
+            ctx.fillText(tag, HUD.x + 44, rowY + 42);
           }
 
           ctx.textAlign = "right";
@@ -431,28 +471,38 @@ export default function RacingStage({
       }
 
       // --- cars, over everything so they are never lost under the readout ----
+      // Hot-seat marks neither: both cars are being driven from this keyboard,
+      // and the colours plus the legend already say which is whose.
       drawCar(ctx, world.cars[them], them, false);
-      drawCar(ctx, world.cars[me], me, true);
+      drawCar(ctx, world.cars[me], me, !view.hotseat);
 
       // --- net status, small and out of the way -----------------------------
-      ctx.textAlign = "left";
-      ctx.fillStyle = MUTED;
-      ctx.font = `500 14px ${MONO}`;
-      const rtt = view.net.rttMs !== null ? `  ${Math.round(view.net.rttMs)}ms` : "";
-      ctx.fillText(`${view.net.mode}${rtt}`, 18, FIELD_H - 18);
+      // There is no wire in hot-seat, so there is nothing honest to print.
+      if (!view.hotseat) {
+        ctx.textAlign = "left";
+        ctx.fillStyle = MUTED;
+        ctx.font = `500 14px ${MONO}`;
+        const rtt = view.net.rttMs !== null ? `  ${Math.round(view.net.rttMs)}ms` : "";
+        ctx.fillText(`${view.net.mode}${rtt}`, 18, FIELD_H - 18);
+      }
 
       // --- overlays ---------------------------------------------------------
-      if (!view.presence[0] || !view.presence[1]) {
+      // Hot-seat fills both seats from the first frame, so it never waits.
+      if (!view.hotseat && (!view.presence[0] || !view.presence[1])) {
         plaque(ctx, "waiting for opponent", "the grid forms when both seats are filled");
       } else if (view.result.over) {
         const winner = view.result.winner;
         const flagged = world.cars[winner === null ? me : winner];
         const seconds = (flagged.finishTick - COUNTDOWN_TICKS) / 60;
-        plaque(
-          ctx,
-          winner === null ? "dead heat" : winner === me ? "you win" : "you lose",
-          flagged.finishTick >= 0 ? `${LAPS} laps in ${seconds.toFixed(1)}s` : null
-        );
+        const title =
+          winner === null
+            ? "dead heat"
+            : view.hotseat
+              ? `${winner === 0 ? "red" : "blue"} takes the flag`
+              : winner === me
+                ? "you win"
+                : "you lose";
+        plaque(ctx, title, flagged.finishTick >= 0 ? `${LAPS} laps in ${seconds.toFixed(1)}s` : null);
       }
 
       // --- frame, drawn last so nothing bleeds over the rule -----------------
@@ -468,15 +518,27 @@ export default function RacingStage({
     };
   }, [opponentPresent, worldRef]);
 
-  const status = !opponentPresent
-    ? "Waiting for the other seat"
-    : result.over
-      ? result.winner === seat
-        ? "You took the flag"
-        : result.winner === null
-          ? "Nothing between you"
-          : "Your opponent took the flag"
-      : `First to ${LAPS} laps — every checkpoint counts`;
+  const status = hotseat
+    ? result.over
+      ? result.winner === null
+        ? "Nothing between them"
+        : `${result.winner === 0 ? "Red" : "Blue"} took the flag`
+      : `First to ${LAPS} laps — every checkpoint counts`
+    : !opponentPresent
+      ? "Waiting for the other seat"
+      : result.over
+        ? result.winner === seat
+          ? "You took the flag"
+          : result.winner === null
+            ? "Nothing between you"
+            : "Your opponent took the flag"
+        : `First to ${LAPS} laps — every checkpoint counts`;
+
+  const label = hotseat
+    ? `Racing circuit seen from above, two cars on one keyboard. The red car drives with W A S D and holds space for the handbrake; the blue car drives with the arrow keys and holds right shift or slash. First to ${LAPS} laps wins.`
+    : `Racing circuit seen from above. You are seat ${seat + 1}, the ${
+        seat === 0 ? "red" : "blue"
+      } car. Steer with the arrow keys or W A S D, and hold space for the handbrake. First to ${LAPS} laps wins.`;
 
   return (
     <div className="mx-auto w-full max-w-[60rem]">
@@ -488,9 +550,7 @@ export default function RacingStage({
         >
           <canvas
             ref={canvasRef}
-            aria-label={`Racing circuit seen from above. You are seat ${seat + 1}, the ${
-              seat === 0 ? "red" : "blue"
-            } car. Steer with the arrow keys or W A S D, and hold space for the handbrake. First to ${LAPS} laps wins.`}
+            aria-label={label}
             role="img"
             className="block h-full w-full"
             style={{ touchAction: "none" }}
@@ -498,11 +558,26 @@ export default function RacingStage({
         </div>
       </Panel>
 
-      <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
-        <Eyebrow>↑ W throttle · ↓ S brake · ← → A D steer · Space handbrake</Eyebrow>
-        <Eyebrow>
-          Off the tarmac <span className="tabular">=</span> no grip, no speed
-        </Eyebrow>
+      {/* Hot-seat trades the flavour line for seat 1's keys: with two people at
+          one keyboard, knowing which half is yours matters more. */}
+      <div className="mt-3 flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
+        {hotseat ? (
+          <>
+            <Eyebrow className="flex items-center gap-2">
+              <SeatMark seat={0} />W S throttle · A D steer · Space handbrake
+            </Eyebrow>
+            <Eyebrow className="flex items-center gap-2">
+              <SeatMark seat={1} />↑ ↓ throttle · ← → steer · R-Shift or / handbrake
+            </Eyebrow>
+          </>
+        ) : (
+          <>
+            <Eyebrow>↑ W throttle · ↓ S brake · ← → A D steer · Space handbrake</Eyebrow>
+            <Eyebrow>
+              Off the tarmac <span className="tabular">=</span> no grip, no speed
+            </Eyebrow>
+          </>
+        )}
       </div>
 
       <div className="mt-2">

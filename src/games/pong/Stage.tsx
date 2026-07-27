@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useRef } from "react";
-import { Eyebrow, Panel, StatusLine } from "@/components/ui";
+import { Eyebrow, Panel, SeatMark, StatusLine } from "@/components/ui";
 import type { Seat, StageProps } from "@/games/types";
 import {
   BALL_R,
@@ -81,10 +81,25 @@ function plaque(ctx: CanvasRenderingContext2D, title: string, sub: string | null
   }
 }
 
+/**
+ * One seat's half of the keyboard, marked with that seat's colour. Hot-seat
+ * only: with two people at one desk the keys are useless unless you can tell
+ * at a glance which set is yours.
+ */
+function ControlHint({ seat, keys }: { seat: Seat; keys: string }) {
+  return (
+    <div className="flex items-center gap-2">
+      <SeatMark seat={seat} />
+      <Eyebrow>{keys}</Eyebrow>
+    </div>
+  );
+}
+
 export default function PongStage({
   worldRef,
   seat,
   setInput,
+  hotseat = false,
   net,
   presence,
   result,
@@ -92,10 +107,18 @@ export default function PongStage({
   const hostRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
 
-  /** This browser's desired paddle position, 0..1. Keyboard only. */
-  const targetRef = useRef(0.5);
-  const sentRef = useRef(-1);
-  const keysRef = useRef({ up: false, down: false });
+  /**
+   * Desired paddle positions, 0..1, indexed by control set. Keyboard only.
+   *
+   * Online only set 0 is live and it steers this browser's seat, whichever that
+   * is. In hot-seat both are live and the index *is* the seat.
+   */
+  const targetsRef = useRef<[number, number]>([0.5, 0.5]);
+  const sentRef = useRef<[number, number]>([-1, -1]);
+  const keysRef = useRef([
+    { up: false, down: false },
+    { up: false, down: false },
+  ]);
 
   /** Props the draw loop needs, mirrored so the loop never has to restart. */
   const viewRef = useRef({ seat, net, presence, result });
@@ -117,10 +140,20 @@ export default function PongStage({
     const set = (event: KeyboardEvent, down: boolean) => {
       if (isTyping(event.target)) return;
       if (event.metaKey || event.ctrlKey || event.altKey) return;
-      if (event.key === "ArrowUp" || event.key === "w") {
-        keysRef.current.up = down;
-      } else if (event.key === "ArrowDown" || event.key === "s") {
-        keysRef.current.down = down;
+      const keys = keysRef.current;
+      const key = event.key;
+      if (hotseat) {
+        // Two people, one keyboard: the halves must not overlap, so the merged
+        // scheme below splits into W/S for seat 0 and the arrows for seat 1.
+        if (key === "w" || key === "W") keys[0].up = down;
+        else if (key === "s" || key === "S") keys[0].down = down;
+        else if (key === "ArrowUp") keys[1].up = down;
+        else if (key === "ArrowDown") keys[1].down = down;
+        else return;
+      } else if (key === "ArrowUp" || key === "w") {
+        keys[0].up = down;
+      } else if (key === "ArrowDown" || key === "s") {
+        keys[0].down = down;
       } else {
         return;
       }
@@ -130,14 +163,23 @@ export default function PongStage({
 
     const onDown = (event: KeyboardEvent) => set(event, true);
     const onUp = (event: KeyboardEvent) => set(event, false);
+    // A lost focus leaves keys stuck down otherwise, and the paddle slides away.
+    const onBlur = () => {
+      keysRef.current = [
+        { up: false, down: false },
+        { up: false, down: false },
+      ];
+    };
 
     window.addEventListener("keydown", onDown, { passive: false });
     window.addEventListener("keyup", onUp);
+    window.addEventListener("blur", onBlur);
     return () => {
       window.removeEventListener("keydown", onDown);
       window.removeEventListener("keyup", onUp);
+      window.removeEventListener("blur", onBlur);
     };
-  }, []);
+  }, [hotseat]);
 
   // --- the draw loop -------------------------------------------------------
   useEffect(() => {
@@ -147,6 +189,9 @@ export default function PongStage({
 
     const ctx = canvas.getContext("2d");
     if (!ctx) return;
+
+    /** Which control sets are live: one browser, one seat — unless hot-seat. */
+    const sets: readonly (0 | 1)[] = hotseat ? [0, 1] : [0];
 
     let cssW = host.clientWidth;
     let cssH = host.clientHeight;
@@ -173,14 +218,18 @@ export default function PongStage({
 
       // --- input: held keys slide the target at a fixed rate ----------------
       const keys = keysRef.current;
-      if (keys.up !== keys.down) {
-        targetRef.current = clamp01(
-          targetRef.current + (keys.down ? 1 : -1) * KEY_SPEED * elapsed
-        );
-      }
-      if (targetRef.current !== sentRef.current) {
-        sentRef.current = targetRef.current;
-        setInput({ paddle: targetRef.current });
+      const targets = targetsRef.current;
+      const sent = sentRef.current;
+      for (const i of sets) {
+        const held = keys[i];
+        if (held.up !== held.down) {
+          targets[i] = clamp01(targets[i] + (held.down ? 1 : -1) * KEY_SPEED * elapsed);
+        }
+        if (targets[i] === sent[i]) continue;
+        sent[i] = targets[i];
+        // Online the seat is implicit — this browser only ever speaks for itself.
+        if (hotseat) setInput({ paddle: targets[i] }, i);
+        else setInput({ paddle: targets[i] });
       }
 
       // --- backing store ----------------------------------------------------
@@ -239,12 +288,15 @@ export default function PongStage({
         ctx.fillText(`rally ${world.rally}`, FIELD_W / 2, FIELD_H - 20);
       }
 
-      // --- net status, small and out of the way -----------------------------
-      ctx.textAlign = "left";
-      ctx.fillStyle = MUTED;
-      ctx.font = `500 14px ${MONO}`;
-      const rtt = view.net.rttMs !== null ? `  ${Math.round(view.net.rttMs)}ms` : "";
-      ctx.fillText(`${view.net.mode}${rtt}`, 18, FIELD_H - 20);
+      // --- net status, small and out of the way. Hot-seat has no wire, and a
+      // --- reassuring "p2p 0ms" would be a lie, so it says nothing. ---------
+      if (!hotseat) {
+        ctx.textAlign = "left";
+        ctx.fillStyle = MUTED;
+        ctx.font = `500 14px ${MONO}`;
+        const rtt = view.net.rttMs !== null ? `  ${Math.round(view.net.rttMs)}ms` : "";
+        ctx.fillText(`${view.net.mode}${rtt}`, 18, FIELD_H - 20);
+      }
 
       // --- paddles ----------------------------------------------------------
       for (const s of [0, 1] as const) {
@@ -257,16 +309,22 @@ export default function PongStage({
         ctx.lineWidth = 3;
         ctx.strokeRect(x + 1.5, y + 1.5, PADDLE_W - 3, PADDLE_H - 3);
 
-        if (s === me) {
-          // Your paddle wears the affordance colour so you never hunt for it.
-          ctx.strokeStyle = ACCENT;
-          ctx.lineWidth = 3;
-          ctx.strokeRect(x - 6, y - 6, PADDLE_W + 12, PADDLE_H + 12);
-          ctx.fillStyle = ACCENT;
+        // Hot-seat has no "you" — both paddles are on this keyboard, so each
+        // wears the keys that drive it instead of the affordance ring.
+        if (hotseat || s === me) {
           ctx.font = `700 15px ${SANS}`;
           ctx.textAlign = "center";
           const labelY = Math.min(Math.max(y - 18, 28), FIELD_H - 14);
-          ctx.fillText("YOU", x + PADDLE_W / 2, labelY);
+          if (hotseat) {
+            ctx.fillStyle = seatColor(s);
+            ctx.fillText(s === 0 ? "W / S" : "↑ / ↓", x + PADDLE_W / 2, labelY);
+          } else {
+            ctx.strokeStyle = ACCENT;
+            ctx.lineWidth = 3;
+            ctx.strokeRect(x - 6, y - 6, PADDLE_W + 12, PADDLE_H + 12);
+            ctx.fillStyle = ACCENT;
+            ctx.fillText("YOU", x + PADDLE_W / 2, labelY);
+          }
         }
       }
 
@@ -309,14 +367,18 @@ export default function PongStage({
         ctx.fillStyle = MUTED;
         ctx.font = `600 13px ${SANS}`;
         ctx.fillText(
-          world.serveTo === me ? "SERVING TO YOU" : "SERVING TO OPPONENT",
+          hotseat
+            ? `SERVING TO PLAYER ${world.serveTo + 1}`
+            : world.serveTo === me
+              ? "SERVING TO YOU"
+              : "SERVING TO OPPONENT",
           FIELD_W / 2,
           FIELD_H / 2 + 156
         );
       }
 
-      // --- overlays ---------------------------------------------------------
-      if (!view.presence[0] || !view.presence[1]) {
+      // --- overlays. Hot-seat never waits: both seats are here from frame one.
+      if (!hotseat && (!view.presence[0] || !view.presence[1])) {
         plaque(ctx, "waiting for opponent", "the table opens when both seats are filled");
       } else {
         // The world knows first; the server's result is the backstop.
@@ -332,8 +394,14 @@ export default function PongStage({
         if (winner !== null) {
           plaque(
             ctx,
-            winner === me ? "you win" : "you lose",
-            `${world.scores[me]} – ${world.scores[them]}`
+            hotseat
+              ? `player ${winner + 1} wins`
+              : winner === me
+                ? "you win"
+                : "you lose",
+            hotseat
+              ? `${world.scores[0]} – ${world.scores[1]}`
+              : `${world.scores[me]} – ${world.scores[them]}`
           );
         }
       }
@@ -349,15 +417,19 @@ export default function PongStage({
       cancelAnimationFrame(frame);
       observer.disconnect();
     };
-  }, [setInput, worldRef]);
+  }, [hotseat, setInput, worldRef]);
 
-  const status = !opponentPresent
-    ? "Waiting for the other seat"
-    : result.over
-      ? result.winner === seat
-        ? "You took the table"
-        : "Your opponent took the table"
-      : "Steer your paddle with ↑ and ↓";
+  const status = hotseat
+    ? result.over
+      ? `Player ${(result.winner ?? 0) + 1} took the table`
+      : "Red steers with W and S · blue with ↑ and ↓"
+    : !opponentPresent
+      ? "Waiting for the other seat"
+      : result.over
+        ? result.winner === seat
+          ? "You took the table"
+          : "Your opponent took the table"
+        : "Steer your paddle with ↑ and ↓";
 
   return (
     <div className="mx-auto w-full max-w-[56rem]">
@@ -369,9 +441,13 @@ export default function PongStage({
         >
           <canvas
             ref={canvasRef}
-            aria-label={`Pong table. You are seat ${seat + 1}, ${
-              seat === 0 ? "red on the left" : "blue on the right"
-            }. Steer with the up and down arrow keys.`}
+            aria-label={
+              hotseat
+                ? "Pong table, two players on one keyboard. Red on the left steers with W and S; blue on the right steers with the up and down arrow keys."
+                : `Pong table. You are seat ${seat + 1}, ${
+                    seat === 0 ? "red on the left" : "blue on the right"
+                  }. Steer with the up and down arrow keys.`
+            }
             role="img"
             className="block h-full w-full"
             style={{ touchAction: "none" }}
@@ -380,7 +456,14 @@ export default function PongStage({
       </Panel>
 
       <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
-        <Eyebrow>↑ ↓ or W / S to steer</Eyebrow>
+        {hotseat ? (
+          <>
+            <ControlHint seat={0} keys="W / S to steer" />
+            <ControlHint seat={1} keys="↑ / ↓ to steer" />
+          </>
+        ) : (
+          <Eyebrow>↑ ↓ or W / S to steer</Eyebrow>
+        )}
         <Eyebrow>Hit off the paddle tip for a steeper return</Eyebrow>
       </div>
 
