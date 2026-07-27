@@ -1,5 +1,5 @@
 import { getGame, type GameId } from "@/games/registry";
-import type { PlayerIndex } from "@/games/types";
+import { supportsSeats, type PlayerIndex } from "@/games/types";
 
 export type Seat = PlayerIndex;
 
@@ -19,17 +19,19 @@ export type RoomPlayer = {
 export type Room = {
   code: string;
   gameId: GameId;
-  /** Index is the seat. null means the seat is open. */
-  players: [RoomPlayer | null, RoomPlayer | null];
+  /** How many seats this room holds. Fixed when the room is created. */
+  seatCount: number;
+  /** Index is the seat, length is `seatCount`. null means the seat is open. */
+  players: (RoomPlayer | null)[];
   state: unknown;
   version: number;
   createdAt: number;
   /** Player ids who have asked for a rematch since the current game ended. */
   rematchVotes: string[];
   /** Games won, by seat, across this session. */
-  wins: [number, number];
+  wins: number[];
   draws: number;
-  /** Seat that moves first next game — alternates so the advantage evens out. */
+  /** Seat that moves first next game — rotates so the advantage evens out. */
   firstSeat: Seat;
 };
 
@@ -50,27 +52,30 @@ export function normalizeCode(input: string): string {
   return input.toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, CODE_LENGTH);
 }
 
-export function createRoom(code: string, gameId: GameId): Room {
+export function createRoom(code: string, gameId: GameId, seatCount = 2): Room {
   const game = getGame(gameId);
   if (!game) throw new Error(`Unknown game: ${gameId}`);
+  if (!supportsSeats(game, seatCount)) {
+    throw new Error(`${game.name} does not seat ${seatCount} players`);
+  }
   return {
     code,
     gameId,
-    players: [null, null],
-    state: game.createInitial(0, 0),
+    seatCount,
+    players: Array.from({ length: seatCount }, () => null),
+    state: game.createInitial(0, 0, seatCount),
     version: 0,
     createdAt: Date.now(),
     rematchVotes: [],
-    wins: [0, 0],
+    wins: Array.from({ length: seatCount }, () => 0),
     draws: 0,
     firstSeat: 0,
   };
 }
 
 export function seatOf(room: Room, playerId: string): Seat | null {
-  if (room.players[0]?.id === playerId) return 0;
-  if (room.players[1]?.id === playerId) return 1;
-  return null;
+  const seat = room.players.findIndex((p) => p?.id === playerId);
+  return seat === -1 ? null : seat;
 }
 
 /**
@@ -98,8 +103,8 @@ export function seatPlayer(
     return { ok: true, seat: existing, changed: false };
   }
 
-  for (const seat of [0, 1] as Seat[]) {
-    if (room.players[seat] === null) {
+  for (let seat = 0; seat < room.seatCount; seat++) {
+    if (room.players[seat] == null) {
       room.players[seat] = { id: playerId, name, userId };
       return { ok: true, seat, changed: true };
     }
@@ -111,14 +116,14 @@ export function seatPlayer(
 export function startRematch(room: Room): Room {
   const game = getGame(room.gameId);
   if (!game) throw new Error(`Unknown game: ${room.gameId}`);
-  const nextFirst: Seat = room.firstSeat === 0 ? 1 : 0;
+  const nextFirst: Seat = (room.firstSeat + 1) % room.seatCount;
   // Matches already finished in this room. Monotonic, so engines that need
   // variety between rounds get a genuinely new value each time rather than
-  // flipping between two.
-  const gameIndex = room.wins[0] + room.wins[1] + room.draws;
+  // cycling through a short set.
+  const gameIndex = room.wins.reduce((a, b) => a + b, 0) + room.draws;
   return {
     ...room,
-    state: game.createInitial(nextFirst, gameIndex),
+    state: game.createInitial(nextFirst, gameIndex, room.seatCount),
     rematchVotes: [],
     firstSeat: nextFirst,
   };
@@ -126,7 +131,7 @@ export function startRematch(room: Room): Room {
 
 /** Records the outcome of a finished game onto the session scoreboard. */
 export function recordResult(room: Room, winner: Seat | null): Room {
-  const wins: [number, number] = [room.wins[0], room.wins[1]];
+  const wins = [...room.wins];
   let draws = room.draws;
   if (winner === null) draws += 1;
   else wins[winner] += 1;

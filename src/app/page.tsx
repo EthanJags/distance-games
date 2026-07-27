@@ -1,5 +1,6 @@
 import { Lobby } from "@/components/Lobby";
 import { GAME_LIST } from "@/games/registry";
+import { seatsFor } from "@/games/types";
 
 export default function HomePage() {
   // Serialize only what the client needs — engines stay on the server.
@@ -9,6 +10,7 @@ export default function HomePage() {
     tagline: g.tagline,
     blurb: g.blurb,
     estMinutes: g.estMinutes,
+    seats: [...seatsFor(g)],
   }));
 
   return <Lobby games={games} />;

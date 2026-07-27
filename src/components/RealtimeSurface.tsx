@@ -18,6 +18,7 @@ export function RealtimeSurface({
   seat,
   players,
   presence,
+  seatCount,
   result,
   sendMove,
   sendSignal,
@@ -27,13 +28,15 @@ export function RealtimeSurface({
   record: RealtimeRecord;
   seat: Seat;
   players: StageProps["players"];
-  presence: [boolean, boolean];
+  presence: readonly boolean[];
+  seatCount: number;
   result: StageProps["result"];
   sendMove: (move: unknown) => void;
   sendSignal: (data: unknown) => void;
   onSignal: (handler: (from: Seat, data: unknown) => void) => () => void;
 }) {
-  const opponentPresent = presence[0] && presence[1];
+  // Everyone has to be here before the simulation is worth running.
+  const opponentPresent = presence.length === seatCount && presence.every(Boolean);
 
   const reportResult = useCallback(
     (winner: Seat | null) => {
@@ -45,6 +48,7 @@ export function RealtimeSurface({
   const options = useMemo(
     () => ({
       seat,
+      playerCount: seatCount,
       opponentPresent,
       seed: record.seed,
       round: record.round,
@@ -53,7 +57,17 @@ export function RealtimeSurface({
       onSignal,
       reportResult,
     }),
-    [seat, opponentPresent, record.seed, record.round, result.over, sendSignal, onSignal, reportResult]
+    [
+      seat,
+      seatCount,
+      opponentPresent,
+      record.seed,
+      record.round,
+      result.over,
+      sendSignal,
+      onSignal,
+      reportResult,
+    ]
   );
 
   const { worldRef, setInput, net, isHost } = useRealtimeMatch(game, options);
@@ -77,6 +91,7 @@ export function RealtimeSurface({
     isHost,
     setInput: setInput as never,
     net,
+    playerCount: seatCount,
     players,
     presence,
     result,

@@ -79,7 +79,7 @@ function run<W, I>(
   controller: (world: W, seat: Seat, tick: number) => I,
   stopWhenOver = true
 ): { world: W; ticks: number } {
-  let world = game.createWorld(seed);
+  let world = game.createWorld(seed, 2);
   for (let t = 0; t < ticks; t++) {
     if (stopWhenOver && game.result(world).over) return { world, ticks: t };
     const inputs: [I, I] = [controller(world, 0, t), controller(world, 1, t)];
@@ -119,7 +119,7 @@ function checkPurity<W, I>(
   game: RealtimeGameDef<W, I>,
   controller: (world: W, seat: Seat, tick: number) => I
 ) {
-  let world = game.createWorld(4242);
+  let world = game.createWorld(4242, 2);
   // Advance a little so the world isn't in its trivial initial state.
   for (let t = 0; t < 120; t++) {
     world = game.step(world, [controller(world, 0, t), controller(world, 1, t)], game.dt);
@@ -638,7 +638,7 @@ async function main() {
       JSON.stringify(w.bombers.map((b) => ({ lives: b.lives, deaths: b.deaths })))
     );
     const softLeft = w.tiles.filter((t) => t === 1).length;
-    const softStart = bomber.createWorld(5).tiles.filter((t) => t === 1).length;
+    const softStart = bomber.createWorld(5, 2).tiles.filter((t) => t === 1).length;
     check(
       "bomber: soft blocks were blown open",
       softLeft < softStart,

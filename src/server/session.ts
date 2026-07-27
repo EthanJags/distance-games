@@ -49,7 +49,7 @@ async function buildSnapshot(room: Room, seat: Seat): Promise<RoomSnapshot> {
   if (!game) throw new Error(`Unknown game ${room.gameId}`);
 
   const store = getStore();
-  const ids = [room.players[0]?.id ?? "", room.players[1]?.id ?? ""];
+  const ids = room.players.map((p) => p?.id ?? "");
   const flags = await store.presence(
     room.code,
     ids.map((id) => id || "__none__")
@@ -60,11 +60,9 @@ async function buildSnapshot(room: Room, seat: Seat): Promise<RoomSnapshot> {
     gameId: room.gameId,
     gameName: game.name,
     seat,
+    seatCount: room.seatCount,
     players: room.players,
-    presence: [
-      room.players[0] !== null && flags[0] === true,
-      room.players[1] !== null && flags[1] === true,
-    ],
+    presence: room.players.map((p, i) => p !== null && flags[i] === true),
     view: game.view(room.state, seat),
     isMyTurn: game.currentPlayer(room.state) === seat,
     turnSeat: game.currentPlayer(room.state),

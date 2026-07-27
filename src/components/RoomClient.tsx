@@ -1,13 +1,13 @@
 "use client";
 
 import Link from "next/link";
-import { useMemo, useState, useSyncExternalStore } from "react";
+import { Fragment, useMemo, useState, useSyncExternalStore } from "react";
 import { Button, Eyebrow, Panel, PlayerChip, StatusLine, Wire } from "@/components/ui";
 import { RealtimeSurface } from "@/components/RealtimeSurface";
 import { getBoard } from "@/games/boards";
 import { getRealtimeGame } from "@/games/realtime";
 import type { RealtimeRecord } from "@/games/realtime-server";
-import { otherSeat, type BoardProps } from "@/games/types";
+import { otherSeat, seatColor, type BoardProps } from "@/games/types";
 import { getPlayerId, getServerName, getStoredName, subscribeName, useRoom } from "@/lib/useRoom";
 
 /**
@@ -85,15 +85,30 @@ function ConnectedRoom({ code, name }: { code: string; name: string }) {
   }
 
   const mySeat = snapshot.seat;
-  const theirSeat = otherSeat(mySeat);
-  const opponent = snapshot.players[theirSeat];
-  const opponentHere = snapshot.presence[theirSeat];
-  const bothConnected = snapshot.presence[0] && snapshot.presence[1];
+  /*
+    "The opponent" is only a thing in a duel. Past two seats the questions that
+    actually matter are how many chairs are still empty and who has dropped, so
+    those are computed for every seat and the duel wording is derived from them
+    rather than the other way round.
+  */
+  const others = snapshot.players
+    .map((player, seat) => ({ player, seat, here: snapshot.presence[seat] === true }))
+    .filter((entry) => entry.seat !== mySeat);
+  const emptySeats = others.filter((o) => o.player === null).length;
+  const droppedOut = others.filter((o) => o.player !== null && !o.here);
+  const roomFull = emptySeats === 0;
+  const everyoneHere = roomFull && droppedOut.length === 0;
+  // Retained for the duel-only wire between two stations.
+  const bothConnected = everyoneHere;
+  const opponent = snapshot.seatCount === 2 ? snapshot.players[otherSeat(mySeat)] : null;
   const Board = getBoard(snapshot.gameId) as React.ComponentType<BoardProps<unknown>> | undefined;
   const realtimeGame = getRealtimeGame(snapshot.gameId);
 
   const iVoted = snapshot.rematchVotes.includes(getPlayerId());
-  const theyVoted = opponent ? snapshot.rematchVotes.includes(opponent.id) : false;
+  const votedOthers = others.filter(
+    (o) => o.player !== null && snapshot.rematchVotes.includes(o.player.id)
+  );
+  const theyVoted = votedOthers.length > 0;
 
   let status: string;
   let tone: "idle" | "active" | "good" | "error" = "idle";
@@ -105,12 +120,17 @@ function ConnectedRoom({ code, name }: { code: string; name: string }) {
       status = "You win.";
       tone = "good";
     } else {
-      status = `${opponent?.name ?? "Your opponent"} wins.`;
+      const victor = snapshot.players[snapshot.result.winner];
+      status = `${victor?.name ?? `Seat ${snapshot.result.winner + 1}`} wins.`;
     }
-  } else if (!opponent) {
-    status = "Waiting for someone to join.";
-  } else if (!opponentHere) {
-    status = `${opponent.name} lost connection — their seat is held.`;
+  } else if (!roomFull) {
+    status =
+      emptySeats === 1
+        ? "Waiting for one more player."
+        : `Waiting for ${emptySeats} more players.`;
+  } else if (droppedOut.length > 0) {
+    const who = droppedOut.map((o) => o.player!.name).join(", ");
+    status = `${who} lost connection — ${droppedOut.length === 1 ? "their seat is" : "their seats are"} held.`;
     tone = "error";
   } else if (snapshot.status) {
     status = snapshot.status;
@@ -119,7 +139,7 @@ function ConnectedRoom({ code, name }: { code: string; name: string }) {
     status = "Your move.";
     tone = "active";
   } else if (snapshot.turnSeat !== null) {
-    status = `${opponent.name}'s move.`;
+    status = `${snapshot.players[snapshot.turnSeat]?.name ?? "Someone else"}'s move.`;
   } else {
     // Nobody holds the turn and the game didn't explain why — realtime games
     // have no turns at all, and their stage carries its own HUD. Say nothing
@@ -127,7 +147,7 @@ function ConnectedRoom({ code, name }: { code: string; name: string }) {
     status = "";
   }
 
-  const played = snapshot.wins[0] + snapshot.wins[1] + snapshot.draws;
+  const played = snapshot.wins.reduce((a, b) => a + b, 0) + snapshot.draws;
 
   return (
     <Shell code={code}>
@@ -137,40 +157,61 @@ function ConnectedRoom({ code, name }: { code: string; name: string }) {
           {played > 0 ? (
             /* The series, as two blocks of colour. Seat order, never rank order. */
             <span className="tabular flex items-center gap-2 text-sm leading-none">
-              <span className="bg-[var(--p0)] px-2 py-1 text-white">{snapshot.wins[0]}</span>
-              <span className="bg-[var(--p1)] px-2 py-1 text-white">{snapshot.wins[1]}</span>
+              {snapshot.wins.map((w, seat) => (
+                <span
+                  key={seat}
+                  className="px-2 py-1"
+                  style={{
+                    background: seatColor(seat),
+                    // Seat 2 is the accent, which is far too light to carry
+                    // white text; the rest are dark enough to need it.
+                    color: seat === 2 ? "var(--ink)" : "#fff",
+                  }}
+                >
+                  {w}
+                </span>
+              ))}
               {snapshot.draws > 0 ? <span className="eyebrow">{snapshot.draws} drawn</span> : null}
             </span>
           ) : null}
         </div>
 
-        {/* Two stations and the rule between them. */}
-        <div className="mt-4 flex items-stretch">
-          <div className="min-w-0 flex-1">
-            <PlayerChip
-              player={snapshot.players[0]}
-              seat={0}
-              connected={snapshot.presence[0]}
-              isYou={mySeat === 0}
-              active={!snapshot.result.over && snapshot.turnSeat === 0}
-            />
-          </div>
-          <Wire live={bothConnected} />
-          <div className="min-w-0 flex-1">
-            <PlayerChip
-              player={snapshot.players[1]}
-              seat={1}
-              connected={snapshot.presence[1]}
-              isYou={mySeat === 1}
-              active={!snapshot.result.over && snapshot.turnSeat === 1}
-            />
-          </div>
+        {/*
+          The stations, with the rule running between them. At two seats this is
+          the original layout exactly; beyond that the row wraps rather than
+          crushing four chips into a phone width, and the wire is dropped —
+          a line between four stations would draw a chain, which is the wrong
+          picture for a free-for-all.
+        */}
+        <div className="mt-4 flex flex-wrap items-stretch gap-y-3">
+          {snapshot.players.map((player, seat) => (
+            <Fragment key={seat}>
+              {seat > 0 && snapshot.seatCount === 2 ? <Wire live={bothConnected} /> : null}
+              <div
+                className={
+                  snapshot.seatCount === 2
+                    ? "min-w-0 flex-1"
+                    : "min-w-0 basis-1/2 px-1 sm:basis-1/4"
+                }
+              >
+                <PlayerChip
+                  player={player}
+                  seat={seat}
+                  connected={snapshot.presence[seat] === true}
+                  isYou={mySeat === seat}
+                  active={!snapshot.result.over && snapshot.turnSeat === seat}
+                />
+              </div>
+            </Fragment>
+          ))}
         </div>
       </div>
 
-      {!opponent ? (
+      {!roomFull ? (
         <Panel className="block-shadow mt-5 p-5">
-          <Eyebrow className="text-[var(--ink)]">Send this to your opponent</Eyebrow>
+          <Eyebrow className="text-[var(--ink)]">
+            {snapshot.seatCount === 2 ? "Send this to your opponent" : "Send this to your players"}
+          </Eyebrow>
           <div className="mt-3 flex flex-wrap items-center gap-4">
             {/* The code is the one thing on this screen that must be read aloud. */}
             <span className="tabular bg-[var(--accent)] px-3 py-1.5 text-3xl leading-none tracking-[0.24em]">
@@ -213,6 +254,7 @@ function ConnectedRoom({ code, name }: { code: string; name: string }) {
             seat={mySeat}
             players={snapshot.players}
             presence={snapshot.presence}
+            seatCount={snapshot.seatCount}
             result={snapshot.result}
             sendMove={sendMove}
             sendSignal={sendSignal}
@@ -222,10 +264,11 @@ function ConnectedRoom({ code, name }: { code: string; name: string }) {
           <Board
             view={snapshot.view}
             seat={mySeat}
-            isMyTurn={snapshot.isMyTurn && opponentHere && !snapshot.result.over}
+            isMyTurn={snapshot.isMyTurn && everyoneHere && !snapshot.result.over}
             result={snapshot.result}
             players={snapshot.players}
             presence={snapshot.presence}
+            playerCount={snapshot.seatCount}
             sendMove={sendMove}
             error={error}
           />

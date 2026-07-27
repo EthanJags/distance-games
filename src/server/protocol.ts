@@ -21,8 +21,10 @@ export type RoomSnapshot = {
   gameName: string;
   /** The receiving player's seat. */
   seat: Seat;
-  players: [PlayerMeta | null, PlayerMeta | null];
-  presence: [boolean, boolean];
+  players: (PlayerMeta | null)[];
+  presence: boolean[];
+  /** How many seats this room holds. */
+  seatCount: number;
   /** Result of `game.view(state, seat)` — already stripped of hidden info. */
   view: unknown;
   isMyTurn: boolean;
@@ -35,7 +37,7 @@ export type RoomSnapshot = {
   result: GameResult;
   /** Game-supplied status line, if the game provides one. */
   status: string | null;
-  wins: [number, number];
+  wins: number[];
   draws: number;
   /** Player ids that have asked for a rematch. */
   rematchVotes: string[];

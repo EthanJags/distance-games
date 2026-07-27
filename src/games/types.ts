@@ -1,7 +1,25 @@
 import type { ComponentType } from "react";
 
-export type PlayerIndex = 0 | 1;
+/**
+ * A seat index, `0` to `playerCount - 1`.
+ *
+ * This was `0 | 1` while every game was a duel, and the narrow type did useful
+ * work: it made a two-element tuple exhaustive. Games for three and four
+ * players cost that, so seat counts are now checked at the edges — a room knows
+ * its `seatCount`, and `seatsFor` says which counts a game will accept — rather
+ * than by the type system counting to two on our behalf.
+ */
+export type PlayerIndex = number;
 export type Seat = PlayerIndex;
+
+/** Player counts a game supports. Absent means the original two-player duel. */
+export function seatsFor(game: AnyGameDef): readonly number[] {
+  return game.seats ?? [2];
+}
+
+export function supportsSeats(game: AnyGameDef, count: number): boolean {
+  return seatsFor(game).includes(count);
+}
 
 /** `winner: null` with `over: true` means a draw. */
 export type GameResult = { over: false } | { over: true; winner: PlayerIndex | null };
@@ -27,6 +45,8 @@ export interface GameDef<S = unknown, M = unknown, V = unknown> {
   blurb: string;
   /** Rough minutes per game, shown on the landing page. */
   estMinutes: number;
+  /** Player counts this game supports. Omit for a two-player-only game. */
+  seats?: readonly number[];
 
   /**
    * `firstPlayer` alternates between games in a room so the first-move
@@ -35,8 +55,11 @@ export interface GameDef<S = unknown, M = unknown, V = unknown> {
    * `gameIndex` counts matches already finished in this room. Engines that
    * need variety between rounds (realtime games seeding a world) use it;
    * turn-based engines simply take one parameter and ignore it.
+   *
+   * `playerCount` is how many seats the room holds. Two-player-only engines
+   * ignore it; anything declaring `seats` must build a state for that many.
    */
-  createInitial(firstPlayer: PlayerIndex, gameIndex: number): S;
+  createInitial(firstPlayer: PlayerIndex, gameIndex: number, playerCount: number): S;
   /** Whose turn it is, or null when nobody can move (game over, or simultaneous setup). */
   currentPlayer(state: S): PlayerIndex | null;
   /** Must validate everything, including whether it's this player's turn. */
@@ -76,6 +99,8 @@ export type RealtimeGameDef<W = unknown, I = unknown> = {
   tagline: string;
   blurb: string;
   estMinutes: number;
+  /** Player counts this game supports. Omit for a two-player-only game. */
+  seats?: readonly number[];
 
   /** Fixed simulation step, in seconds. Both peers must agree exactly. */
   dt: number;
@@ -88,10 +113,13 @@ export type RealtimeGameDef<W = unknown, I = unknown> = {
    * Both peers run this same function, so any nondeterminism shows up as
    * the two screens disagreeing. Use `seed` for anything random.
    */
-  createWorld(seed: number): W;
+  createWorld(seed: number, playerCount: number): W;
   emptyInput(): I;
-  /** Pure fixed-step integration. `inputs[seat]` is that seat's latest input. */
-  step(world: W, inputs: [I, I], dt: number): W;
+  /**
+   * Pure fixed-step integration. `inputs[seat]` is that seat's latest input,
+   * and the array is as long as the match has seats.
+   */
+  step(world: W, inputs: readonly I[], dt: number): W;
   result(world: W): GameResult;
 
   /**
@@ -134,11 +162,25 @@ export type StageProps<W = unknown, I = unknown> = {
   worldRef: { readonly current: W };
   seat: Seat;
   isHost: boolean;
-  /** Publish this browser's input. Call freely; it's read once per tick. */
-  setInput: (input: I) => void;
+  /**
+   * Publish an input. Call freely; it's read once per tick.
+   *
+   * `seat` may be omitted online, where a browser only ever speaks for itself.
+   * In hot-seat it must be passed, because one machine drives both seats.
+   */
+  setInput: (input: I, seat?: Seat) => void;
+  /**
+   * True when both seats are played on this one keyboard, with no opponent and
+   * no network. A stage in hot-seat must bind a second set of keys and call
+   * `setInput(input, 1)` for them; `net` is meaningless and should be hidden.
+   */
+  hotseat?: boolean;
   net: NetStatus;
-  players: [PlayerMeta | null, PlayerMeta | null];
-  presence: [boolean, boolean];
+  /** One entry per seat, indexed by seat. */
+  players: readonly (PlayerMeta | null)[];
+  presence: readonly boolean[];
+  /** How many seats this match holds. `players.length` agrees with it. */
+  playerCount: number;
   result: GameResult;
 };
 
@@ -159,9 +201,12 @@ export type BoardProps<V = unknown> = {
   /** True when this player may act right now. */
   isMyTurn: boolean;
   result: GameResult;
-  players: [PlayerMeta | null, PlayerMeta | null];
+  /** One entry per seat, indexed by seat. */
+  players: readonly (PlayerMeta | null)[];
   /** Live connection state per seat. */
-  presence: [boolean, boolean];
+  presence: readonly boolean[];
+  /** How many seats this match holds. `players.length` agrees with it. */
+  playerCount: number;
   /** Send a move to the server. Fire-and-forget; a new `view` arrives on success. */
   sendMove: (move: unknown) => void;
   /** Server's rejection of the last move, if any. */
@@ -170,15 +215,37 @@ export type BoardProps<V = unknown> = {
 
 export type BoardComponent<V = unknown> = ComponentType<BoardProps<V>>;
 
-/** Seat 0 is always amber, seat 1 is always cyan, in every game. */
+/**
+ * Seat 0 is red and seat 1 is blue in every game, so a player learns their
+ * colour once and it never moves.
+ *
+ * Seats 2 and 3 spend the rest of the palette rather than inventing outside it.
+ * That costs the rule that yellow is never a player — it is the affordance
+ * colour in every duel — so a game seating three or more must carry hints and
+ * highlights on paper and white instead, and must not put a yellow seat next to
+ * a yellow legal-move ghost.
+ */
+const SEAT_COLORS = ["var(--p0)", "var(--p1)", "var(--accent)", "var(--ink)"] as const;
+const SEAT_COLORS_SOFT = [
+  "var(--p0-soft)",
+  "var(--p1-soft)",
+  "var(--accent-soft)",
+  "var(--faint)",
+] as const;
+
 export function seatColor(seat: Seat): string {
-  return seat === 0 ? "var(--p0)" : "var(--p1)";
+  return SEAT_COLORS[seat] ?? SEAT_COLORS[0];
 }
 
 export function seatColorSoft(seat: Seat): string {
-  return seat === 0 ? "var(--p0-soft)" : "var(--p1-soft)";
+  return SEAT_COLORS_SOFT[seat] ?? SEAT_COLORS_SOFT[0];
 }
 
+/** Only meaningful in a duel; `nextSeat` is the N-player generalisation. */
 export function otherSeat(seat: Seat): Seat {
   return seat === 0 ? 1 : 0;
+}
+
+export function nextSeat(seat: Seat, playerCount: number): Seat {
+  return (seat + 1) % playerCount;
 }

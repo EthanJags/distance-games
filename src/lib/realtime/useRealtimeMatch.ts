@@ -27,6 +27,8 @@ type GuestMessage = { t: "i"; i: unknown };
 
 export type RealtimeMatchOptions = {
   seat: Seat;
+  /** How many seats the match holds. */
+  playerCount: number;
   opponentPresent: boolean;
   /** From the server record, so both peers build the same starting world. */
   seed: number;
@@ -44,10 +46,11 @@ export function useRealtimeMatch<W, I>(
   game: RealtimeGameDef<W, I>,
   options: RealtimeMatchOptions
 ) {
-  const { seat, opponentPresent, seed, round, over, sendSignal, onSignal, reportResult } = options;
+  const { seat, playerCount, opponentPresent, seed, round, over, sendSignal, onSignal, reportResult } =
+    options;
   const isHost = seat === 0;
 
-  const worldRef = useRef<W>(game.createWorld(seed));
+  const worldRef = useRef<W>(game.createWorld(seed, playerCount));
   const localInputRef = useRef<I>(game.emptyInput());
   const remoteInputRef = useRef<I>(game.emptyInput());
   const peerRef = useRef<PeerHandle | null>(null);
@@ -73,11 +76,11 @@ export function useRealtimeMatch<W, I>(
 
   /** Rebuild the world whenever the server hands us a new round or seed. */
   useEffect(() => {
-    worldRef.current = gameRef.current.createWorld(seed);
+    worldRef.current = gameRef.current.createWorld(seed, playerCount);
     localInputRef.current = gameRef.current.emptyInput();
     remoteInputRef.current = gameRef.current.emptyInput();
     reportedRef.current = false;
-  }, [seed, round]);
+  }, [seed, round, playerCount]);
 
   // --- transport -----------------------------------------------------------
   useEffect(() => {

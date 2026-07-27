@@ -33,6 +33,8 @@ export type GameCard = {
   tagline: string;
   blurb: string;
   estMinutes: number;
+  /** Player counts this game supports. */
+  seats: number[];
 };
 
 export function Lobby({ games }: { games: GameCard[] }) {
@@ -44,6 +46,21 @@ export function Lobby({ games }: { games: GameCard[] }) {
   const [joinCode, setJoinCode] = useState("");
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  /*
+    Online sends a link to someone elsewhere; local puts both players on this
+    keyboard. It changes what every card does, so it sits with the cards rather
+    than in the masthead, and the cards restate it on their own face — a mode
+    you can't see from the thing it modifies is a mode people click through.
+  */
+  const [mode, setMode] = useState<"online" | "local">("online");
+  /*
+    How many seats. This filters the list rather than greying it, because a
+    disabled card still reads as a game you could play if you fiddled with it —
+    and most of these are duels, so at 3 and 4 the honest answer is a shorter
+    shelf, not a longer one wearing a lock.
+  */
+  const [seats, setSeats] = useState(2);
+  const shown = games.filter((g) => g.seats.includes(seats));
 
   function persistName(next: string) {
     setDraftName(next);
@@ -52,12 +69,17 @@ export function Lobby({ games }: { games: GameCard[] }) {
 
   async function startGame(gameId: string) {
     setError(null);
+    // Hot-seat needs no room, so there is nothing to await and nothing to fail.
+    if (mode === "local") {
+      router.push(`/local/${gameId}?seats=${seats}`);
+      return;
+    }
     setBusy(gameId);
     try {
       const res = await fetch("/api/rooms", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ gameId }),
+        body: JSON.stringify({ gameId, seats }),
       });
       const data = (await res.json()) as { code?: string; error?: string };
       if (!res.ok || !data.code) throw new Error(data.error ?? "Could not start that game");
@@ -196,8 +218,66 @@ export function Lobby({ games }: { games: GameCard[] }) {
         <SectionRule n="01">
           <span id="pick-a-game">Start a game</span>
         </SectionRule>
+
+        {/* Two states of one control, so the choice reads as a switch rather
+            than as two buttons that happen to sit together. */}
+        <div className="mt-7 flex flex-wrap items-center gap-5">
+          <div
+            role="radiogroup"
+            aria-label="How many players"
+            className="inline-flex border-2 border-[var(--ink)] bg-[var(--card)]"
+          >
+            {[2, 3, 4].map((n) => (
+              <button
+                key={n}
+                role="radio"
+                aria-checked={seats === n}
+                onClick={() => setSeats(n)}
+                className={`tabular px-4 py-2 text-sm font-medium ${
+                  seats === n
+                    ? "bg-[var(--ink)] text-[var(--paper)]"
+                    : "text-[var(--ink)] hover:bg-[var(--accent-soft)]"
+                }`}
+              >
+                {n}P
+              </button>
+            ))}
+          </div>
+          <div
+            role="radiogroup"
+            aria-label="How you want to play"
+            className="inline-flex border-2 border-[var(--ink)] bg-[var(--card)]"
+          >
+            {(
+              [
+                ["online", "Online"],
+                ["local", "Same screen"],
+              ] as const
+            ).map(([value, label]) => (
+              <button
+                key={value}
+                role="radio"
+                aria-checked={mode === value}
+                onClick={() => setMode(value)}
+                className={`px-4 py-2 text-sm font-medium tracking-wide transition-none ${
+                  mode === value
+                    ? "bg-[var(--ink)] text-[var(--paper)]"
+                    : "text-[var(--ink)] hover:bg-[var(--accent-soft)]"
+                }`}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+          <p className="max-w-[40ch] text-sm leading-[1.6] text-[var(--muted)]">
+            {mode === "online"
+              ? "Starts a room and gives you a link to send. You play from wherever you are."
+              : "Both players on this one keyboard. No room, no link, no waiting."}
+          </p>
+        </div>
+
         <ul className="mt-7 grid gap-5 sm:grid-cols-2 lg:grid-cols-3">
-          {games.map((game, i) => (
+          {shown.map((game, i) => (
             <li key={game.id}>
               <button
                 onClick={() => startGame(game.id)}
@@ -219,7 +299,11 @@ export function Lobby({ games }: { games: GameCard[] }) {
                   <span className="mt-6 flex items-center justify-between border-t-2 border-[var(--ink)] pt-3">
                     <span className="eyebrow tabular">~{game.estMinutes} min</span>
                     <span className="eyebrow text-[var(--ink)]">
-                      {busy === game.id ? "Starting…" : "Start →"}
+                      {busy === game.id
+                        ? "Starting…"
+                        : mode === "local"
+                          ? "Same screen →"
+                          : "Start →"}
                     </span>
                   </span>
                 </span>
@@ -227,6 +311,12 @@ export function Lobby({ games }: { games: GameCard[] }) {
             </li>
           ))}
         </ul>
+        {shown.length === 0 ? (
+          <p className="mt-7 max-w-[46ch] text-sm leading-[1.6] text-[var(--muted)]">
+            Nothing seats {seats} players yet. Most of these games are duels —
+            try 2P, or pick a game below that says otherwise.
+          </p>
+        ) : null}
       </section>
 
       {/* ---- 02 join ------------------------------------------------------- */}
