@@ -536,6 +536,52 @@ function SoccerPlate() {
   );
 }
 
+/**
+ * Chess — the fork. One knight, one trunk, two branches: both are legal and
+ * only one of them can be answered. Fill weight says which side a piece is on,
+ * the way the board itself does — White hollow, Black solid.
+ */
+function ChessPlate() {
+  const cell = 26;
+  // Indices run one square outside the frame on every side, so the board is
+  // cut by the card rather than fitted to it. Dark squares are the game's own.
+  const dark = [];
+  for (let i = 0; i < 7; i++) {
+    for (let j = 0; j < 5; j++) {
+      if ((i + j) % 2 !== 0) continue;
+      dark.push(
+        <rect
+          key={`${i}-${j}`}
+          x={(i - 1) * cell + 16}
+          y={(j - 1) * cell + 6}
+          width={cell}
+          height={cell}
+          fill="var(--faint)"
+        />,
+      );
+    }
+  }
+
+  return (
+    <Plate>
+      {dark}
+
+      {/* Two knight moves from one square: two across, then one either way.
+          They share the long leg, so the mark is the shape of the problem. */}
+      <g stroke={YELLOW} strokeWidth="5" strokeLinecap="square" fill="none">
+        <path d="M 55 45 H 107" />
+        <path d="M 107 19 V 71" />
+      </g>
+
+      {/* Black's knight, solid. White's king and the piece beside it, hollow —
+          and there is no move that answers both. */}
+      <circle cx="55" cy="45" r="11" fill={BLUE} />
+      <rect x="97" y="9" width="20" height="20" fill={PAPER} stroke={RED} strokeWidth="3.5" />
+      <circle cx="107" cy="71" r="10" fill={PAPER} stroke={RED} strokeWidth="3.5" />
+    </Plate>
+  );
+}
+
 /** Fallback for a game registered without a plate of its own. */
 function GenericPlate({ index }: { index: number }) {
   const color = [RED, BLUE, YELLOW][index % 3];
@@ -562,6 +608,7 @@ const PLATES: Record<string, () => React.JSX.Element> = {
   volley: VolleyPlate,
   bomber: BomberPlate,
   soccer: SoccerPlate,
+  chess: ChessPlate,
 };
 
 export function GamePlate({ id, index }: { id: string; index: number }) {
