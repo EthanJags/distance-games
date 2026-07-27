@@ -2,7 +2,7 @@
 
 import { useEffect, useRef } from "react";
 import { Eyebrow, Panel, StatusLine } from "@/components/ui";
-import type { PlayerIndex, Seat, StageProps } from "@/games/types";
+import { seatColor, type PlayerIndex, type Seat, type StageProps } from "@/games/types";
 import {
   FIELD_H,
   FIELD_W,
@@ -10,7 +10,7 @@ import {
   MAX_LIVES,
   RELOAD_TICKS,
   SHELL_R,
-  SPAWNS,
+  spawnsFor,
   TANK_R,
   WALLS,
   type Tank,
@@ -34,8 +34,19 @@ const P0 = "#d5311f";
 const P1 = "#1b4a9c";
 const ACCENT = "#f0b510";
 
-const SEAT_COLOR = [P0, P1] as const;
-const SEAT_NAME = ["RED", "BLUE"] as const;
+/**
+ * Seat 0 is red and seat 1 is blue everywhere on the site. Seats 2 and 3 spend
+ * the rest of the palette — yellow and black — and both of those already have a
+ * job in this game, so both are paid for below.
+ *
+ * Black is the wall colour, so a black tank on a black block would vanish. Every
+ * seat mark is drawn with an outline, and seat 3's outline inverts to white: the
+ * hull, the barrel and its shells all carry a white edge, which reads on paper
+ * and on structure alike. Nothing else in the arena is outlined in white.
+ */
+const SEAT_COLOR = [P0, P1, ACCENT, INK] as const;
+const SEAT_NAME = ["RED", "BLUE", "YELLOW", "BLACK"] as const;
+const SEAT_EDGE = [INK, INK, INK, CARD] as const;
 
 const MONO = "ui-monospace, SFMono-Regular, Menlo, monospace";
 const SANS = 'system-ui, -apple-system, "Segoe UI", sans-serif';
@@ -44,6 +55,64 @@ const SANS = 'system-ui, -apple-system, "Segoe UI", sans-serif';
 const MAX_DPR = 2;
 /** Keyboard turret traverse, rad/sec. Roughly the engine's own slew rate. */
 const KEY_AIM_SPEED = 2.6;
+
+/**
+ * Hot-seat control sets. One row per seat, in seat order, bound by `event.code`
+ * so the physical key is what matters — see the note in the keyboard effect.
+ */
+const SCHEMES: readonly {
+  fwd: string;
+  back: string;
+  left: string;
+  right: string;
+  aimCcw: string;
+  aimCw: string;
+  fire: readonly string[];
+  hint: string;
+}[] = [
+  {
+    fwd: "KeyW",
+    back: "KeyS",
+    left: "KeyA",
+    right: "KeyD",
+    aimCcw: "KeyQ",
+    aimCw: "KeyE",
+    fire: ["Space"],
+    hint: "W/S drive · A/D hull · Q/E turret · space fires",
+  },
+  {
+    fwd: "ArrowUp",
+    back: "ArrowDown",
+    left: "ArrowLeft",
+    right: "ArrowRight",
+    aimCcw: "Comma",
+    aimCw: "Period",
+    fire: ["ShiftRight", "Slash"],
+    hint: "↑/↓ drive · ←/→ hull · ,/. turret · right shift (or /) fires",
+  },
+  {
+    fwd: "KeyI",
+    back: "KeyK",
+    left: "KeyJ",
+    right: "KeyL",
+    aimCcw: "KeyU",
+    aimCw: "KeyO",
+    fire: ["KeyP"],
+    hint: "I/K drive · J/L hull · U/O turret · P fires",
+  },
+  {
+    fwd: "KeyT",
+    back: "KeyG",
+    left: "KeyF",
+    right: "KeyH",
+    aimCcw: "KeyR",
+    aimCw: "KeyY",
+    fire: ["KeyV"],
+    hint: "T/G drive · F/H hull · R/Y turret · V fires",
+  },
+];
+
+const MAX_SEATS = SCHEMES.length;
 
 type Held = {
   fwd: boolean;
@@ -121,27 +190,31 @@ export default function TanksStage({
   net,
   players,
   presence,
+  playerCount,
   result,
 }: StageProps<TanksWorld, TanksInput>) {
   const hostRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
 
+  /** How many crews are in it. Two is the duel; three and four are a free-for-all. */
+  const seats = Math.max(2, Math.min(playerCount || 2, MAX_SEATS));
+
   /**
-   * Two control sets, not two seats. Online only set 0 is ever written — both
-   * halves of the keyboard plus the mouse feed the one player sitting here.
-   * In hot-seat they split, and set 1 belongs to blue.
+   * Control sets, not seats. Online only set 0 is ever written — every scheme
+   * plus the mouse feeds the one player sitting here. In hot-seat they split,
+   * one set per seat, and each set owns its own half of the keyboard.
    */
-  const heldRef = useRef<[Held, Held]>([noHeld(), noHeld()]);
+  const heldRef = useRef<Held[]>([noHeld(), noHeld(), noHeld(), noHeld()]);
   const pointerRef = useRef<Pointer>(null);
   /**
    * Which device last laid each gun. The pointer wins the moment it moves, and
-   * Q/E take it back — so a mouse player never fights a stale keyboard bearing
-   * and a trackpad-less player is never stuck. Set 1 is keys-only: one mouse
-   * cannot serve two turrets.
+   * the turret keys take it back — so a mouse player never fights a stale
+   * keyboard bearing and a trackpad-less player is never stuck. Only set 0 ever
+   * sees the pointer: one mouse cannot serve four turrets.
    */
-  const aimModeRef = useRef<["none" | "pointer" | "keys", "none" | "keys"]>(["none", "none"]);
+  const aimModeRef = useRef<("none" | "pointer" | "keys")[]>(["none", "none", "none", "none"]);
   /** Each keyboard's own bearing, integrated here rather than in the engine. */
-  const keyAimRef = useRef<[number, number]>([0, 0]);
+  const keyAimRef = useRef<number[]>([0, 0, 0, 0]);
 
   /** Chrome the draw loop needs but that changes at React's pace, not 60fps. */
   const hudRef = useRef({ seat, net, players, presence, result });
@@ -149,9 +222,9 @@ export default function TanksStage({
     hudRef.current = { seat, net, players, presence, result };
   }, [seat, net, players, presence, result]);
 
-  // In hot-seat both seats are here from the first frame; there is nobody to
+  // In hot-seat every seat is here from the first frame; there is nobody to
   // wait for.
-  const opponentHere = hotseat || presence[seat === 0 ? 1 : 0];
+  const everyoneHere = hotseat || presence.slice(0, seats).every((there, i) => i === seat || there);
 
   /* ------------------------------- keyboard ------------------------------- */
 
@@ -165,70 +238,50 @@ export default function TanksStage({
         target.tagName === "TEXTAREA" ||
         target.tagName === "SELECT");
 
-    // Online the arrows are a second name for WASD; in hot-seat they are the
-    // other player's half of the keyboard.
-    const arrows = hotseat ? held[1] : held[0];
+    /**
+     * Physical key → the control sets it feeds. Bound by `event.code` because
+     * that is the key's place on the keyboard, not the letter printed on it: on
+     * an AZERTY board `event.key` for the W position is "z", and four players
+     * sharing one keyboard need the *positions* to stay where they are.
+     */
+    const bound = new Map<string, [number, keyof Held][]>();
+    const add = (code: string, set: number, field: keyof Held) => {
+      const list = bound.get(code);
+      if (list) list.push([set, field]);
+      else bound.set(code, [[set, field]]);
+    };
+    const bindScheme = (scheme: (typeof SCHEMES)[number], set: number, driveOnly = false) => {
+      add(scheme.fwd, set, "fwd");
+      add(scheme.back, set, "back");
+      add(scheme.left, set, "left");
+      add(scheme.right, set, "right");
+      if (driveOnly) return;
+      add(scheme.aimCcw, set, "aimCcw");
+      add(scheme.aimCw, set, "aimCw");
+      for (const code of scheme.fire) add(code, set, "fireKey");
+    };
+
+    if (hotseat) {
+      // One keyboard, one scheme per seat.
+      for (let i = 0; i < seats; i++) bindScheme(SCHEMES[i], i);
+    } else {
+      bindScheme(SCHEMES[0], 0);
+      // Online the arrows are a second name for WASD. The rest of seat 1's
+      // scheme stays unbound: they would be new keys on one that already works.
+      bindScheme(SCHEMES[1], 0, true);
+    }
 
     const set = (event: KeyboardEvent, down: boolean) => {
       if (isTyping(event.target)) return;
       // Right shift is blue's trigger, so it can't be treated as a modifier —
       // but it never sets `shiftKey` on its own keydown anyway.
       if (event.metaKey || event.ctrlKey || event.altKey) return;
-      switch (event.code) {
-        case "ArrowUp":
-          arrows.fwd = down;
-          break;
-        case "KeyW":
-          held[0].fwd = down;
-          break;
-        case "ArrowDown":
-          arrows.back = down;
-          break;
-        case "KeyS":
-          held[0].back = down;
-          break;
-        case "ArrowLeft":
-          arrows.left = down;
-          break;
-        case "KeyA":
-          held[0].left = down;
-          break;
-        case "ArrowRight":
-          arrows.right = down;
-          break;
-        case "KeyD":
-          held[0].right = down;
-          break;
-        case "KeyQ":
-          held[0].aimCcw = down;
-          if (down) aimModeRef.current[0] = "keys";
-          break;
-        case "KeyE":
-          held[0].aimCw = down;
-          if (down) aimModeRef.current[0] = "keys";
-          break;
-        case "Space":
-          held[0].fireKey = down;
-          break;
-        // Blue's turret and trigger. Bound only in hot-seat: online they would
-        // be new keys on a scheme that already works.
-        case "Comma":
-          if (!hotseat) return;
-          held[1].aimCcw = down;
-          if (down) aimModeRef.current[1] = "keys";
-          break;
-        case "Period":
-          if (!hotseat) return;
-          held[1].aimCw = down;
-          if (down) aimModeRef.current[1] = "keys";
-          break;
-        case "ShiftRight":
-        case "Slash":
-          if (!hotseat) return;
-          held[1].fireKey = down;
-          break;
-        default:
-          return;
+      const targets = bound.get(event.code);
+      if (!targets) return;
+      for (const [i, field] of targets) {
+        held[i][field] = down;
+        // Taking the turret keys takes the gun back off the mouse.
+        if (down && (field === "aimCcw" || field === "aimCw")) aimModeRef.current[i] = "keys";
       }
       // Only once we know it's a game key, so the page still scrolls otherwise.
       event.preventDefault();
@@ -238,13 +291,7 @@ export default function TanksStage({
       // A held key repeats; the state is already set, but the page must still
       // not scroll underneath it.
       if (event.repeat) {
-        if (
-          event.code === "Space" ||
-          event.code.startsWith("Arrow") ||
-          (hotseat && event.code === "Slash")
-        ) {
-          event.preventDefault();
-        }
+        if (bound.has(event.code)) event.preventDefault();
         return;
       }
       set(event, true);
@@ -274,7 +321,7 @@ export default function TanksStage({
       window.removeEventListener("keyup", onUp);
       window.removeEventListener("blur", onBlur);
     };
-  }, [hotseat]);
+  }, [hotseat, seats]);
 
   /* -------------------------------- pointer ------------------------------- */
 
@@ -350,6 +397,19 @@ export default function TanksStage({
     let frame = 0;
     let last = 0;
 
+    /**
+     * Yellow is the affordance colour in a duel and seat 2's colour once a third
+     * crew sits down, so from three players up the arena stops spending it on
+     * anything that isn't that seat: your own ring goes white, and the marks
+     * that were yellow take the colour of the seat they belong to.
+     */
+    const duel = seats === 2;
+    const youTint = duel ? ACCENT : CARD;
+    const youLabel = duel ? ACCENT : INK;
+    const loadedTint = (idx: number) => (duel ? ACCENT : SEAT_COLOR[idx]);
+    /** What your own gun's marks are painted in: the duel's yellow, or your seat. */
+    const ownTint = (idx: number) => (duel && !hotseat ? ACCENT : SEAT_COLOR[idx]);
+
     const text = (
       s: string,
       x: number,
@@ -369,13 +429,16 @@ export default function TanksStage({
 
     const drawTank = (t: Tank, idx: PlayerIndex, tick: number, mine: boolean) => {
       const color = SEAT_COLOR[idx];
+      const edge = SEAT_EDGE[idx];
       // Spawn protection blinks rather than tinting, so the seat colour never lies.
       const ghost = t.invuln > 0 && tick % 12 < 6;
 
       ctx.save();
       ctx.translate(t.x, t.y);
       ctx.rotate(t.hull);
-      ctx.fillStyle = INK;
+      // Tracks are structure-black on every hull — except black's, which would
+      // then be one solid silhouette against a block.
+      ctx.fillStyle = edge === INK ? INK : MUTED;
       ctx.fillRect(-15, -14, 30, 5);
       ctx.fillRect(-15, 9, 30, 5);
       if (ghost) {
@@ -385,7 +448,7 @@ export default function TanksStage({
       } else {
         ctx.fillStyle = color;
         ctx.fillRect(-14, -10, 28, 20);
-        ctx.strokeStyle = INK;
+        ctx.strokeStyle = edge;
         ctx.lineWidth = 2.5;
         ctx.strokeRect(-12.75, -8.75, 25.5, 17.5);
       }
@@ -394,9 +457,18 @@ export default function TanksStage({
       ctx.save();
       ctx.translate(t.x, t.y);
       ctx.rotate(t.turret);
+      ctx.lineCap = "butt";
+      // The barrel is a black bar, so black's gets a white casing under it.
+      if (edge !== INK) {
+        ctx.strokeStyle = edge;
+        ctx.lineWidth = 9;
+        ctx.beginPath();
+        ctx.moveTo(0, 0);
+        ctx.lineTo(26, 0);
+        ctx.stroke();
+      }
       ctx.strokeStyle = INK;
       ctx.lineWidth = 5;
-      ctx.lineCap = "butt";
       ctx.beginPath();
       ctx.moveTo(0, 0);
       ctx.lineTo(26, 0);
@@ -404,48 +476,68 @@ export default function TanksStage({
       if (!ghost) {
         ctx.fillStyle = color;
         ctx.fillRect(-8, -8, 16, 16);
-        ctx.strokeStyle = INK;
+        ctx.strokeStyle = edge;
         ctx.lineWidth = 2.5;
         ctx.strokeRect(-6.75, -6.75, 13.5, 13.5);
       }
       ctx.restore();
 
       if (mine) {
-        // Your hull wears the affordance colour so you never hunt for it.
-        ctx.strokeStyle = ACCENT;
+        // Your own hull wears a ring so you never hunt for it. In a duel that
+        // ring is the affordance colour; with three or four crews yellow is a
+        // seat, so it becomes white — which belongs to no seat at all.
+        ctx.strokeStyle = youTint;
         ctx.lineWidth = 2.5;
         ctx.strokeRect(t.x - TANK_R - 6, t.y - TANK_R - 6, (TANK_R + 6) * 2, (TANK_R + 6) * 2);
-        text("YOU", t.x, t.y - TANK_R - 14, ACCENT, 13, "center", "700");
+        text("YOU", t.x, t.y - TANK_R - 14, youLabel, 13, "center", "700");
       }
     };
 
-    const drawDown = (t: Tank, idx: PlayerIndex) => {
-      const spawn = SPAWNS[idx];
-      ctx.strokeStyle = SEAT_COLOR[idx];
+    /** A hull that is rebuilding, or one that is never coming back. */
+    const drawDown = (t: Tank, idx: PlayerIndex, spawn: { x: number; y: number }) => {
+      const out = t.lives <= 0;
+      ctx.strokeStyle = out ? MUTED : SEAT_COLOR[idx];
       ctx.lineWidth = 2;
       ctx.setLineDash([6, 5]);
       ctx.strokeRect(spawn.x - TANK_R, spawn.y - TANK_R, TANK_R * 2, TANK_R * 2);
       ctx.setLineDash([]);
-      if (t.lives > 0) {
+      if (out) {
+        // Knocked out for good: the berth is struck through rather than counting.
+        ctx.strokeStyle = MUTED;
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.moveTo(spawn.x - TANK_R, spawn.y - TANK_R);
+        ctx.lineTo(spawn.x + TANK_R, spawn.y + TANK_R);
+        ctx.moveTo(spawn.x + TANK_R, spawn.y - TANK_R);
+        ctx.lineTo(spawn.x - TANK_R, spawn.y + TANK_R);
+        ctx.stroke();
+      } else {
         text(String(Math.ceil(t.respawn / 60)), spawn.x, spawn.y - TANK_R - 10, INK, 18, "center", "700", MONO);
       }
     };
 
     const drawHud = (world: TanksWorld, me: Seat) => {
-      for (let i = 0; i < 2; i++) {
-        const idx: PlayerIndex = i === 0 ? 0 : 1;
+      const count = world.tanks.length;
+      for (let idx = 0; idx < count; idx++) {
         const t = world.tanks[idx];
-        const right = idx === 1;
+        // Two crews take the top corners, as they always have; three and four
+        // fill the bottom ones, and the block mirrors so it reads outward.
+        const right = idx % 2 === 1;
+        const bottom = idx >= 2;
         const edge = right ? FIELD_W - 26 : 26;
+        const nameY = bottom ? FIELD_H - 26 : 26;
+        const pipY = bottom ? FIELD_H - 47 : 34;
+        const barY = bottom ? FIELD_H - 58 : 53;
         const color = SEAT_COLOR[idx];
         const meta = hudRef.current.players[idx];
         const who = meta ? meta.name.slice(0, 12) : "open seat";
+        const gone = t.lives <= 0;
 
         text(
           `${SEAT_NAME[idx]} · ${who}${idx === me && !hotseat ? " (you)" : ""}`.toUpperCase(),
           edge,
-          26,
-          INK,
+          nameY,
+          gone ? MUTED : INK,
           11,
           right ? "right" : "left"
         );
@@ -454,27 +546,33 @@ export default function TanksStage({
           const lx = right ? edge - 13 - l * 17 : edge + l * 17;
           if (l < t.lives) {
             ctx.fillStyle = color;
-            ctx.fillRect(lx, 34, 13, 13);
+            ctx.fillRect(lx, pipY, 13, 13);
+            // A black pip on paper needs its own edge or it reads as a hole.
+            if (SEAT_EDGE[idx] !== INK) {
+              ctx.strokeStyle = CARD;
+              ctx.lineWidth = 1.5;
+              ctx.strokeRect(lx + 1.5, pipY + 1.5, 10, 10);
+            }
           } else {
             ctx.strokeStyle = FAINT;
             ctx.lineWidth = 2;
-            ctx.strokeRect(lx + 1, 35, 11, 11);
+            ctx.strokeRect(lx + 1, pipY + 1, 11, 11);
           }
         }
 
-        // Reload. Both bars are shown: knowing when the other gun is hot is
-        // half the duel, and it's symmetric information.
+        // Reload. Every bar is shown: knowing which guns are hot is half the
+        // game, and it's symmetric information.
         const barW = MAX_LIVES * 17 - 4;
         const x0 = right ? edge - barW : edge;
         const loaded = 1 - t.reload / RELOAD_TICKS;
         ctx.fillStyle = PAPER;
-        ctx.fillRect(x0, 53, barW, 5);
-        ctx.fillStyle = t.reload === 0 ? ACCENT : MUTED;
-        if (right) ctx.fillRect(x0 + barW * (1 - loaded), 53, barW * loaded, 5);
-        else ctx.fillRect(x0, 53, barW * loaded, 5);
+        ctx.fillRect(x0, barY, barW, 5);
+        ctx.fillStyle = t.reload === 0 ? loadedTint(idx) : MUTED;
+        if (right) ctx.fillRect(x0 + barW * (1 - loaded), barY, barW * loaded, 5);
+        else ctx.fillRect(x0, barY, barW * loaded, 5);
         ctx.strokeStyle = INK;
         ctx.lineWidth = 1;
-        ctx.strokeRect(x0 - 0.5, 52.5, barW + 1, 6);
+        ctx.strokeRect(x0 - 0.5, barY - 0.5, barW + 1, 6);
       }
 
       text(clock(MATCH_TICKS - world.tick), FIELD_W / 2, 34, INK, 22, "center", "700", MONO);
@@ -507,6 +605,9 @@ export default function TanksStage({
       if (!world) return;
       const me = hudRef.current.seat;
       const mine = world.tanks[me];
+      // The world is the authority on how many crews are in it.
+      const live = world.tanks.length;
+      const spawns = spawnsFor(live);
 
       const scale = Math.min(cssW / FIELD_W, cssH / FIELD_H);
       const ox = (cssW - FIELD_W * scale) / 2;
@@ -524,7 +625,7 @@ export default function TanksStage({
        * that set drives — the pointer's bearing depends on where it sits, and
        * the keyboard bearing is seeded from the turret it takes over.
        */
-      const layGun = (i: 0 | 1, held: Held, tank: Tank): number | null => {
+      const layGun = (i: number, held: Held, tank: Tank): number | null => {
         if (held.aimCcw !== held.aimCw) {
           if (aimModeRef.current[i] !== "keys") keyAimRef.current[i] = tank.turret;
           keyAimRef.current[i] = wrap(
@@ -533,7 +634,7 @@ export default function TanksStage({
           aimModeRef.current[i] = "keys";
         }
         if (aimModeRef.current[i] === "keys") return keyAimRef.current[i];
-        // Only set 0 ever reaches the pointer; set 1 has no mouse to consult.
+        // Only set 0 ever reaches the pointer; the rest have no mouse to consult.
         if (i === 0 && aimModeRef.current[0] === "pointer" && aimAt !== null) {
           return Math.atan2(aimAt.y - tank.y, aimAt.x - tank.x);
         }
@@ -549,12 +650,15 @@ export default function TanksStage({
 
       // Set 0 drives `mine` in both modes — hot-seat sits in seat 0.
       const aim = layGun(0, heldRef.current[0], mine);
-      let aim1: number | null = null;
+      // One bearing per set, kept so each live gun can draw its own aim ray.
+      const aims: (number | null)[] = [aim, null, null, null];
       if (hotseat) {
-        // One keyboard, two seats: each half is published under its own seat.
-        aim1 = layGun(1, heldRef.current[1], world.tanks[1]);
+        // One keyboard, up to four seats: each set is published under its own.
         setInput(commit(heldRef.current[0], aim), 0);
-        setInput(commit(heldRef.current[1], aim1), 1);
+        for (let i = 1; i < live; i++) {
+          aims[i] = layGun(i, heldRef.current[i], world.tanks[i]);
+          setInput(commit(heldRef.current[i], aims[i]), i);
+        }
       } else {
         setInput(commit(heldRef.current[0], aim));
       }
@@ -591,7 +695,7 @@ export default function TanksStage({
       // Spawn marks.
       ctx.strokeStyle = FAINT;
       ctx.lineWidth = 2;
-      for (const s of SPAWNS) ctx.strokeRect(s.x - 20, s.y - 20, 40, 40);
+      for (const s of spawns) ctx.strokeRect(s.x - 20, s.y - 20, 40, 40);
 
       // Walls and blocks are one system: everything black bounces a shell.
       ctx.fillStyle = INK;
@@ -605,11 +709,11 @@ export default function TanksStage({
       // well short of the wall — it shows where the barrel points, not where
       // the shell ends up. Working that out is the game.
       //
-      // In hot-seat both rays are drawn, in seat colour rather than the
-      // affordance colour: both guns are "yours", so only the colour separates
-      // them.
+      // In hot-seat every ray is drawn, in seat colour rather than the
+      // affordance colour: all the guns are "yours", so only the colour
+      // separates them.
       const aimRay = (t: Tank, color: string) => {
-        if (t.respawn !== 0) return;
+        if (t.respawn !== 0 || t.lives <= 0) return;
         const dx = Math.cos(t.turret);
         const dy = Math.sin(t.turret);
         ctx.strokeStyle = color;
@@ -621,60 +725,100 @@ export default function TanksStage({
         ctx.stroke();
         ctx.setLineDash([]);
       };
-      if (aim !== null) aimRay(mine, hotseat ? SEAT_COLOR[0] : ACCENT);
-      if (hotseat && aim1 !== null) aimRay(world.tanks[1], SEAT_COLOR[1]);
+      if (aim !== null) aimRay(mine, hotseat ? SEAT_COLOR[0] : ownTint(me));
+      if (hotseat) for (let i = 1; i < live; i++) if (aims[i] !== null) aimRay(world.tanks[i], SEAT_COLOR[i]);
 
-      // Shells. A shell that has bounced is outlined in the affordance colour:
-      // it can now kill anyone, including the tank that fired it.
+      /**
+       * Shells. Every shell carries its owner's colour — with four crews firing,
+       * whose shell that is matters as much as where it is going.
+       *
+       * The danger read is the shape, not the hue. An unbounced shell is a small
+       * square, inert to the tank that fired it; once it has bounced it becomes a
+       * bigger diamond on a white halo, and it will kill anyone it touches. That
+       * used to be told in yellow, which stopped working the moment yellow became
+       * a seat — and the halo has a second job, because it is also what makes
+       * black's shells visible against black walls.
+       */
       for (const b of world.shells) {
         const angle = Math.atan2(b.vy, b.vx);
+        const color = SEAT_COLOR[b.owner] ?? P0;
+        const armed = b.bounces > 0;
         ctx.save();
         ctx.translate(b.x, b.y);
         ctx.rotate(angle);
-        ctx.strokeStyle = SEAT_COLOR[b.owner];
+
+        // The trail: one line for a fresh shell, a longer double for an armed one.
+        ctx.strokeStyle = color;
         ctx.lineWidth = 2;
         ctx.beginPath();
         ctx.moveTo(-22, 0);
         ctx.lineTo(-SHELL_R, 0);
         ctx.stroke();
-        ctx.fillStyle = b.bounces > 0 ? ACCENT : SEAT_COLOR[b.owner];
-        ctx.fillRect(-SHELL_R, -SHELL_R, SHELL_R * 2, SHELL_R * 2);
-        ctx.strokeStyle = INK;
-        ctx.lineWidth = 2;
-        ctx.strokeRect(-SHELL_R + 1, -SHELL_R + 1, SHELL_R * 2 - 2, SHELL_R * 2 - 2);
+
+        if (armed) {
+          ctx.rotate(Math.PI / 4);
+          const r = SHELL_R * 1.7;
+          ctx.fillStyle = CARD;
+          ctx.fillRect(-r - 2.5, -r - 2.5, (r + 2.5) * 2, (r + 2.5) * 2);
+          ctx.fillStyle = color;
+          ctx.fillRect(-r, -r, r * 2, r * 2);
+          ctx.strokeStyle = INK;
+          ctx.lineWidth = 2;
+          ctx.strokeRect(-r + 1, -r + 1, r * 2 - 2, r * 2 - 2);
+        } else {
+          if (SEAT_EDGE[b.owner] !== INK) {
+            ctx.fillStyle = CARD;
+            ctx.fillRect(-SHELL_R - 2, -SHELL_R - 2, (SHELL_R + 2) * 2, (SHELL_R + 2) * 2);
+          }
+          ctx.fillStyle = color;
+          ctx.fillRect(-SHELL_R, -SHELL_R, SHELL_R * 2, SHELL_R * 2);
+          ctx.strokeStyle = INK;
+          ctx.lineWidth = 2;
+          ctx.strokeRect(-SHELL_R + 1, -SHELL_R + 1, SHELL_R * 2 - 2, SHELL_R * 2 - 2);
+        }
         ctx.restore();
       }
 
-      for (let i = 0; i < 2; i++) {
-        const idx: PlayerIndex = i === 0 ? 0 : 1;
+      for (let idx = 0; idx < live; idx++) {
         const t = world.tanks[idx];
-        if (t.respawn > 0) drawDown(t, idx);
+        if (t.respawn > 0) drawDown(t, idx, spawns[idx]);
         else drawTank(t, idx, world.tick, idx === me && !hotseat);
       }
 
-      // Crosshair, last so nothing draws over it.
+      // Crosshair, last so nothing draws over it. A black seat's crosshair is
+      // laid on a white one, so it still reads while you line a shot up on a wall.
       if (aimModeRef.current[0] === "pointer" && aimAt !== null) {
-        ctx.strokeStyle = ACCENT;
-        ctx.lineWidth = 2;
-        ctx.strokeRect(aimAt.x - 9, aimAt.y - 9, 18, 18);
-        ctx.beginPath();
-        ctx.moveTo(aimAt.x - 16, aimAt.y);
-        ctx.lineTo(aimAt.x - 11, aimAt.y);
-        ctx.moveTo(aimAt.x + 11, aimAt.y);
-        ctx.lineTo(aimAt.x + 16, aimAt.y);
-        ctx.moveTo(aimAt.x, aimAt.y - 16);
-        ctx.lineTo(aimAt.x, aimAt.y - 11);
-        ctx.moveTo(aimAt.x, aimAt.y + 11);
-        ctx.lineTo(aimAt.x, aimAt.y + 16);
-        ctx.stroke();
+        const tint = ownTint(me);
+        const passes: [string, number][] = tint === INK ? [[CARD, 5], [tint, 2]] : [[tint, 2]];
+        for (const [color, width] of passes) {
+          ctx.strokeStyle = color;
+          ctx.lineWidth = width;
+          ctx.strokeRect(aimAt.x - 9, aimAt.y - 9, 18, 18);
+          ctx.beginPath();
+          ctx.moveTo(aimAt.x - 16, aimAt.y);
+          ctx.lineTo(aimAt.x - 11, aimAt.y);
+          ctx.moveTo(aimAt.x + 11, aimAt.y);
+          ctx.lineTo(aimAt.x + 16, aimAt.y);
+          ctx.moveTo(aimAt.x, aimAt.y - 16);
+          ctx.lineTo(aimAt.x, aimAt.y - 11);
+          ctx.moveTo(aimAt.x, aimAt.y + 11);
+          ctx.lineTo(aimAt.x, aimAt.y + 16);
+          ctx.stroke();
+        }
       }
 
       drawHud(world, me);
 
       // --- overlays ---------------------------------------------------------
       const hud = hudRef.current;
-      if (!hotseat && (!hud.presence[0] || !hud.presence[1])) {
-        plaque(ctx, "waiting for opponent", "the arena opens when both seats are filled", ACCENT);
+      const waiting = !hotseat && hud.presence.slice(0, live).some((there) => !there);
+      if (waiting) {
+        plaque(
+          ctx,
+          live === 2 ? "waiting for opponent" : "waiting for the field",
+          `the arena opens when ${live === 2 ? "both" : `all ${live}`} seats are filled`,
+          duel ? ACCENT : INK
+        );
       } else {
         // The world knows first; the server's result is the backstop.
         const winner: PlayerIndex | null = world.over
@@ -693,8 +837,13 @@ export default function TanksStage({
                   ? "you win"
                   : "you lose",
             winner === null
-              ? "both hulls burning"
-              : `${world.tanks[me].lives} – ${world.tanks[me === 0 ? 1 : 0].lives} hulls left`,
+              ? live === 2
+                ? "both hulls burning"
+                : "the last hulls burned together"
+              : live === 2
+                ? // The duel reads yours first; a free-for-all reads in seat order.
+                  `${world.tanks[me].lives} – ${world.tanks[me === 0 ? 1 : 0].lives} hulls left`
+                : `${world.tanks.map((t) => t.lives).join(" – ")} hulls left`,
             winner === null ? INK : SEAT_COLOR[winner]
           );
         }
@@ -713,12 +862,14 @@ export default function TanksStage({
       cancelAnimationFrame(frame);
       observer.disconnect();
     };
-  }, [setInput, worldRef, hotseat]);
+  }, [setInput, worldRef, hotseat, seats]);
 
   /* -------------------------------- chrome -------------------------------- */
 
-  const status = !opponentHere
-    ? "Waiting for the other seat"
+  const status = !everyoneHere
+    ? seats === 2
+      ? "Waiting for the other seat"
+      : `Waiting for ${seats} crews`
     : result.over
       ? result.winner === null
         ? "Both hulls burning — a draw."
@@ -727,21 +878,29 @@ export default function TanksStage({
           : result.winner === seat
             ? "The arena is yours."
             : "You're out of hulls."
-      : "Three hulls each. Shells bounce twice — including back into you.";
+      : seats === 2
+        ? "Three hulls each. Shells bounce twice — including back into you."
+        : `Three hulls each, ${seats} crews, last one standing. Shells bounce twice — including back into you.`;
 
   return (
     <div className="mx-auto flex w-full max-w-[60rem] flex-col gap-3">
       <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1">
         <Eyebrow>Tanks</Eyebrow>
         {hotseat ? (
+          // Every seat's half of the keyboard, in its own colour. The colour is
+          // a swatch rather than the type: yellow text on paper is unreadable,
+          // and black text would say nothing at all.
           <span className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-[var(--muted)]">
-            <span>
-              <b className="text-[var(--p0)]">RED</b> W/S drive · A/D hull · Q/E turret · space fires
-            </span>
-            <span>
-              <b className="text-[var(--p1)]">BLUE</b> ↑/↓ drive · ←/→ hull · ,/. turret · right
-              shift (or /) fires
-            </span>
+            {SCHEMES.slice(0, seats).map((scheme, i) => (
+              <span key={i} className="flex items-center gap-1.5">
+                <span
+                  aria-hidden
+                  className="inline-block h-2.5 w-2.5 border border-[var(--ink)]"
+                  style={{ backgroundColor: seatColor(i) }}
+                />
+                <b className="text-[var(--ink)]">{SEAT_NAME[i]}</b> {scheme.hint}
+              </span>
+            ))}
           </span>
         ) : (
           <span className="text-xs text-[var(--muted)]">
@@ -760,9 +919,14 @@ export default function TanksStage({
             ref={canvasRef}
             aria-label={
               hotseat
-                ? "Tank arena, two players on one keyboard. Red drives with W and S, turns the hull with A and D, turns the turret with Q and E, and fires with space. Blue drives with the up and down arrows, turns the hull with left and right, turns the turret with comma and period, and fires with right shift."
-                : `Tank arena. You are seat ${seat + 1}, ${
-                    seat === 0 ? "red on the left" : "blue on the right"
+                ? `Tank arena, ${seats} players on one keyboard. ${SCHEMES.slice(0, seats)
+                    .map((scheme, i) => `${SEAT_NAME[i].toLowerCase()}: ${scheme.hint}`)
+                    .join(". ")}.`
+                    .replace(/·/g, ",")
+                    .replace(/↑\/↓/g, "up and down arrows")
+                    .replace(/←\/→/g, "left and right arrows")
+                : `Tank arena. You are seat ${seat + 1}, ${SEAT_NAME[seat]?.toLowerCase() ?? "red"}${
+                    seats === 2 ? (seat === 0 ? ", on the left" : ", on the right") : ""
                   }. W and S drive, A and D turn the hull, Q and E turn the turret, space fires.`
             }
             role="img"
@@ -775,10 +939,10 @@ export default function TanksStage({
 
       <div className="flex flex-wrap items-center justify-between gap-2">
         <Eyebrow>Bank shots off the black</Eyebrow>
-        <Eyebrow className="text-right">A yellow shell has bounced and will kill anyone</Eyebrow>
+        <Eyebrow className="text-right">A shell drawn as a diamond has bounced — it kills anyone</Eyebrow>
       </div>
 
-      <StatusLine tone={result.over ? "good" : opponentHere ? "active" : "idle"}>
+      <StatusLine tone={result.over ? "good" : everyoneHere ? "active" : "idle"}>
         {status}
       </StatusLine>
     </div>

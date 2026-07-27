@@ -1,19 +1,22 @@
 import type { GameResult, RealtimeGameDef, Seat } from "@/games/types";
 
 /* ------------------------------------------------------------------ *
- * Snake Duel — two snakes, one grid.
+ * Snake — two to four snakes, one grid.
  *
  * The simulation is a lockstep grid: `dt` never moves anything. Snakes
  * advance one cell every `stepEvery` ticks, and every timer in here is
- * an integer tick counter, so both peers agree on the exact tick a
+ * an integer tick counter, so every peer agrees on the exact tick a
  * snake turns, eats or dies. Wall-clock would put them in different
  * cells within a minute.
  *
  * Everything is pure — no Math.random, no Date.now, no module state.
- * Pellets come from an xorshift threaded through the world, so both
- * peers roll the same cell on the same tick. Bodies are arrays, which
+ * Pellets come from an xorshift threaded through the world, so every
+ * peer rolls the same cell on the same tick. Bodies are arrays, which
  * makes mutation easy to do by accident: every write here builds a new
  * array rather than pushing into the one it was handed.
+ *
+ * The duel is the two-seat case of the royale and behaves exactly as it
+ * always did: same opening, same deaths, same scoring.
  * ------------------------------------------------------------------ */
 
 /* ---- field --------------------------------------------------------------- */
@@ -35,12 +38,15 @@ export const FIELD_H = HUD_H + BOARD_H;
 /* ---- match --------------------------------------------------------------- */
 
 export const WIN_ROUNDS = 3;
-/** A round of nothing but head-on draws scores nobody, so the match needs a floor. */
+/** A round nobody survives scores nobody, so the match needs a floor. */
 export const MAX_ROUNDS = 9;
-/** 60s. On expiry the longer snake takes the round — a stalemate can't run forever. */
+/** 60s. On expiry the longest snake takes the round — a stalemate can't run forever. */
 export const ROUND_TICKS = 60 * 60;
 /** 1.5s of frozen board between rounds, so you can see what killed you. */
 export const INTERMISSION_TICKS = 90;
+
+/** Seat colours in words. The stage paints them; the status line names them. */
+export const SEAT_WORDS = ["red", "blue", "yellow", "black"] as const;
 
 /* ---- pace ---------------------------------------------------------------- */
 
@@ -52,6 +58,12 @@ const STEP_MIN = 4;
 const SPEEDUP_EVERY = 600;
 
 export const START_LEN = 4;
+/**
+ * Two pellets whatever the seat count. Four snakes racing for the same two is
+ * the point of a royale, and holding the count down also holds the *total*
+ * growth rate down — three seats' worth of extra body on one board fills it
+ * quickly enough without help.
+ */
 const PELLET_COUNT = 2;
 /** Segments a pellet is worth, paid out one per grid step. */
 const PELLET_GROW = 3;
@@ -92,6 +104,8 @@ export type Snake = {
  * `round` is what stops that stickiness leaking across a round boundary: a
  * fresh snake spawns facing a fixed direction, and without the stamp the last
  * direction of the previous round would read as a turn on the opening tick.
+ * Every seat carries its own stamp, so one seat's stale direction can never be
+ * read as another's turn.
  */
 export type SnakeInput = { dir: Dir | null; round: number };
 
@@ -99,7 +113,8 @@ export type SnakeWorld = {
   tick: number;
   /** xorshift32 state. Never zero. */
   rng: number;
-  snakes: [Snake, Snake];
+  /** One per seat. `snakes.length` is the match's player count. */
+  snakes: Snake[];
   pellets: Cell[];
   /** Ticks until the next grid step. Counts down to zero, then the snakes move. */
   stepIn: number;
@@ -108,7 +123,7 @@ export type SnakeWorld = {
   /** Ticks elapsed in this round — drives both the speed ramp and the timeout. */
   roundTick: number;
   /** Rounds won, indexed by seat. */
-  scores: [number, number];
+  scores: number[];
   /** 1-based; the first round is round one. */
   round: number;
   /** Ticks left of the frozen board between rounds. 0 while a round is live. */
@@ -149,15 +164,61 @@ function inBounds(c: Cell): boolean {
   return c.x >= 0 && c.y >= 0 && c.x < COLS && c.y < ROWS;
 }
 
-const SPAWNS: readonly { x: number; y: number; dir: Dir }[] = [
-  // Opposite sides, running away from each other, mirrored through the centre
-  // so neither seat has the better half of the board.
-  { x: 5, y: 12, dir: 3 },
-  { x: COLS - 6, y: ROWS - 13, dir: 1 },
-];
+type Spawn = { x: number; y: number; dir: Dir };
 
-function makeSnake(seat: Seat): Snake {
-  const spawn = SPAWNS[seat];
+/**
+ * Cells a three- or four-way opening gives every snake before the wall ahead
+ * of it forces a turn. The duel deals both seats twelve, and dealing one seat
+ * more than another is a real edge: on the opening cadence each cell is about
+ * an eighth of a second of thinking.
+ */
+const RUNWAY = 15;
+
+/**
+ * Openings, one table per seat count. Every snake starts facing away from a
+ * fight it did not choose, so nobody spends the opening of a round escaping a
+ * head-on they were dealt.
+ *
+ * Two is the original duel, untouched: opposite sides, running away from each
+ * other, mirrored through the centre so neither seat has the better half.
+ *
+ * Three and four can't be mirrored pairs, so they're pursuit rings instead —
+ * every snake runs along an edge in the same clockwise sense, chasing the one
+ * ahead and chased by the one behind. That makes the seats symmetric by
+ * rotation rather than reflection: each has exactly one snake in front and one
+ * behind, no two ever face each other, and — because the runway is what pins
+ * the coordinate each one starts on — all of them meet a wall on the same step.
+ * Four is exactly a half-turn symmetric: seats 0 and 2 are the same opening
+ * rotated through the centre, as are 1 and 3.
+ */
+const SPAWNS: Record<number, readonly Spawn[]> = {
+  2: [
+    { x: 5, y: 12, dir: 3 },
+    { x: COLS - 6, y: ROWS - 13, dir: 1 },
+  ],
+  3: [
+    { x: 4, y: RUNWAY, dir: 3 }, // left, up the left edge
+    { x: COLS - 1 - RUNWAY, y: 3, dir: 0 }, // top, right along the top
+    { x: RUNWAY, y: ROWS - 3, dir: 2 }, // bottom, left along the bottom
+  ],
+  4: [
+    { x: COLS - 1 - RUNWAY, y: 4, dir: 0 }, // right along the top
+    { x: COLS - 5, y: ROWS - 1 - RUNWAY, dir: 1 }, // down the right edge
+    { x: RUNWAY, y: ROWS - 5, dir: 2 }, // left along the bottom
+    { x: 4, y: RUNWAY, dir: 3 }, // up the left edge
+  ],
+};
+
+export const SEAT_COUNTS: readonly number[] = [2, 3, 4];
+
+/** Anything the room can't seat falls back to the duel. */
+function seatCount(playerCount: number | undefined): number {
+  const n = Math.round(playerCount ?? 2);
+  return SPAWNS[n] === undefined ? 2 : n;
+}
+
+function makeSnake(seat: Seat, count: number): Snake {
+  const spawn = SPAWNS[count][seat];
   const step = DIRS[spawn.dir];
   const body: Cell[] = [];
   // The tail trails behind the head, so a snake never starts inside itself.
@@ -167,10 +228,15 @@ function makeSnake(seat: Seat): Snake {
   return { body, dir: spawn.dir, queue: [], grow: 0, alive: true };
 }
 
+function makeSnakes(count: number): Snake[] {
+  return Array.from({ length: count }, (_, seat) => makeSnake(seat, count));
+}
+
 /**
  * Picks a free cell for a pellet. Enumerating the free cells rather than
- * rejection-sampling keeps the number of PRNG draws fixed — one — so the two
- * peers can't fall out of step over how many rolls a crowded board took.
+ * rejection-sampling keeps the number of PRNG draws fixed — one — so peers
+ * can't fall out of step over how many rolls a crowded board took. Four snakes
+ * make the board crowdeder than two, so this matters more, not less.
  */
 function pickFree(
   snakes: readonly Snake[],
@@ -230,7 +296,7 @@ function applyTurn(s: Snake): Snake {
 
 /** A fresh board. Scores, the match clock and the PRNG carry over. */
 function startRound(world: SnakeWorld): SnakeWorld {
-  const snakes: [Snake, Snake] = [makeSnake(0), makeSnake(1)];
+  const snakes = makeSnakes(world.snakes.length);
 
   let rng = world.rng;
   let pellets: Cell[] = [];
@@ -255,16 +321,31 @@ function startRound(world: SnakeWorld): SnakeWorld {
   };
 }
 
+/** The one highest score, or null when the lead is shared. */
+function soleLeader(scores: readonly number[]): Seat | null {
+  let best = -1;
+  let leader: Seat | null = null;
+  for (let s = 0; s < scores.length; s++) {
+    if (scores[s] > best) {
+      best = scores[s];
+      leader = s;
+    } else if (scores[s] === best) {
+      leader = null;
+    }
+  }
+  return leader;
+}
+
 /**
  * Books a round result. A draw scores nobody, so `MAX_ROUNDS` is the backstop
- * that stops two suicidal players playing forever.
+ * that stops a table of suicidal players playing forever.
  */
 function endRound(world: SnakeWorld, winner: Seat | null): SnakeWorld {
-  const scores: [number, number] = [world.scores[0], world.scores[1]];
+  const scores = world.scores.slice();
   if (winner !== null) scores[winner] += 1;
 
-  const matchWinner: Seat | null =
-    scores[0] >= WIN_ROUNDS ? 0 : scores[1] >= WIN_ROUNDS ? 1 : null;
+  const reached = scores.findIndex((s) => s >= WIN_ROUNDS);
+  const matchWinner: Seat | null = reached >= 0 ? reached : null;
   const exhausted = world.round >= MAX_ROUNDS;
   const over = matchWinner !== null || exhausted;
 
@@ -274,10 +355,13 @@ function endRound(world: SnakeWorld, winner: Seat | null): SnakeWorld {
     lastRoundWinner: winner,
     intermission: over ? 0 : INTERMISSION_TICKS,
     over,
-    winner: over
-      ? (matchWinner ?? (scores[0] === scores[1] ? null : scores[0] > scores[1] ? 0 : 1))
-      : null,
+    winner: over ? (matchWinner ?? soleLeader(scores)) : null,
   };
+}
+
+function seatName(seat: Seat): string {
+  const word = SEAT_WORDS[seat] ?? `seat ${seat + 1}`;
+  return word[0].toUpperCase() + word.slice(1);
 }
 
 /* ---- the game ------------------------------------------------------------ */
@@ -285,26 +369,28 @@ function endRound(world: SnakeWorld, winner: Seat | null): SnakeWorld {
 export const snake: RealtimeGameDef<SnakeWorld, SnakeInput> = {
   kind: "realtime",
   id: "snake",
-  name: "Snake Duel",
-  tagline: "Two snakes, one grid",
+  name: "Snake",
+  tagline: "Last snake on the grid",
   blurb:
-    "Steer your snake with the arrow keys, eat the yellow pellets and grow. Hit a wall or any body — yours or theirs — and the round is your opponent's. First to three rounds takes the match.",
+    "Steer your snake with the arrow keys, eat the yellow pellets and grow. Hit a wall or any body — yours or anyone else's — and you're out. The last snake alive takes the round, and the first to three rounds takes the match.",
   estMinutes: 6,
+  seats: SEAT_COUNTS,
 
   dt: 1 / 60,
   width: FIELD_W,
   height: FIELD_H,
 
-  createWorld(seed) {
+  createWorld(seed, playerCount) {
+    const count = seatCount(playerCount);
     const base: SnakeWorld = {
       tick: 0,
       rng: (seed | 0) === 0 ? 0x9e3779b9 | 0 : seed | 0,
-      snakes: [makeSnake(0), makeSnake(1)],
+      snakes: makeSnakes(count),
       pellets: [],
       stepIn: STEP_START,
       stepEvery: STEP_START,
       roundTick: 0,
-      scores: [0, 0],
+      scores: Array<number>(count).fill(0),
       round: 0,
       intermission: 0,
       lastRoundWinner: null,
@@ -331,12 +417,14 @@ export const snake: RealtimeGameDef<SnakeWorld, SnakeInput> = {
       return intermission === 0 ? startRound(next) : next;
     }
 
+    const count = world.snakes.length;
+
     // Turns are taken every tick, not only on a grid step, so a press made
-    // between two steps is buffered rather than dropped.
-    const queued: [Snake, Snake] = [
-      enqueue(world.snakes[0], inputs[0], world.round),
-      enqueue(world.snakes[1], inputs[1], world.round),
-    ];
+    // between two steps is buffered rather than dropped. A snake that died
+    // earlier in the round is scenery and takes no more orders.
+    const queued = world.snakes.map((s, seat) =>
+      s.alive ? enqueue(s, inputs[seat], world.round) : s
+    );
 
     const roundTick = world.roundTick + 1;
     const stepEvery = stepEveryFor(roundTick);
@@ -350,61 +438,70 @@ export const snake: RealtimeGameDef<SnakeWorld, SnakeInput> = {
 
     /* --- one grid step --- */
 
-    const turned: [Snake, Snake] = [applyTurn(queued[0]), applyTurn(queued[1])];
-    const heads: [Cell, Cell] = [
-      { x: turned[0].body[0].x + DIRS[turned[0].dir].x, y: turned[0].body[0].y + DIRS[turned[0].dir].y },
-      { x: turned[1].body[0].x + DIRS[turned[1].dir].x, y: turned[1].body[0].y + DIRS[turned[1].dir].y },
-    ];
+    const turned = queued.map((s) => (s.alive ? applyTurn(s) : s));
+    const heads: Cell[] = turned.map((s) =>
+      s.alive ? { x: s.body[0].x + DIRS[s.dir].x, y: s.body[0].y + DIRS[s.dir].y } : s.body[0]
+    );
 
-    const eaten: [number, number] = [
-      world.pellets.findIndex((p) => p.x === heads[0].x && p.y === heads[0].y),
-      world.pellets.findIndex((p) => p.x === heads[1].x && p.y === heads[1].y),
-    ];
-    const owed: [number, number] = [
-      turned[0].grow + (eaten[0] >= 0 ? PELLET_GROW : 0),
-      turned[1].grow + (eaten[1] >= 0 ? PELLET_GROW : 0),
-    ];
-    const keepTail: [boolean, boolean] = [owed[0] > 0, owed[1] > 0];
-
+    const eaten = turned.map((s, seat) =>
+      s.alive ? world.pellets.findIndex((p) => p.x === heads[seat].x && p.y === heads[seat].y) : -1
+    );
+    const owed = turned.map((s, seat) => s.grow + (eaten[seat] >= 0 ? PELLET_GROW : 0));
     // Cells that are still body *after* this step. A tail that's moving on
     // leaves its cell free, so chasing a tail exactly is legal — that's the
-    // difference between snake and a maze.
+    // difference between snake and a maze. A corpse never moves on, so all of
+    // it stays solid: the wreck of a snake is a wall for whoever is left.
+    const keepTail = turned.map((s, seat) => !s.alive || owed[seat] > 0);
+
     const blocked = new Set<number>();
-    for (const seat of [0, 1] as const) {
+    for (let seat = 0; seat < count; seat++) {
       const body = turned[seat].body;
       const upto = keepTail[seat] ? body.length : body.length - 1;
       for (let i = 0; i < upto; i++) blocked.add(key(body[i].x, body[i].y));
     }
 
-    const dead: [boolean, boolean] = [false, false];
-    for (const seat of [0, 1] as const) {
+    const dead = turned.map((s) => !s.alive);
+    for (let seat = 0; seat < count; seat++) {
+      if (dead[seat]) continue;
       const h = heads[seat];
       if (!inBounds(h) || blocked.has(key(h.x, h.y))) dead[seat] = true;
     }
-    // Two heads into the same cell kills both — the round is a draw.
-    if (heads[0].x === heads[1].x && heads[0].y === heads[1].y) {
-      dead[0] = true;
-      dead[1] = true;
+    // Heads into the same cell kill everyone who wanted it. Two snakes is the
+    // duel's mutual kill; three is the same rule and the same reasoning — the
+    // cell holds one snake, nothing distinguishes the claimants, and picking a
+    // survivor by seat order would hand seat 0 a collision it didn't win.
+    // Only cells on the board are contested; a head already over the edge is
+    // dead against the wall, not against whoever else went over with it.
+    const claims = new Map<number, Seat[]>();
+    for (let seat = 0; seat < count; seat++) {
+      if (!turned[seat].alive || !inBounds(heads[seat])) continue;
+      const k = key(heads[seat].x, heads[seat].y);
+      const seats = claims.get(k);
+      if (seats === undefined) claims.set(k, [seat]);
+      else seats.push(seat);
+    }
+    for (const seats of claims.values()) {
+      if (seats.length < 2) continue;
+      for (const seat of seats) dead[seat] = true;
     }
 
-    const snakes: [Snake, Snake] = [turned[0], turned[1]];
-    for (const seat of [0, 1] as const) {
-      if (dead[seat]) {
-        // A dead snake freezes where it crashed, so the intermission shows why.
-        snakes[seat] = { ...turned[seat], alive: false };
-        continue;
-      }
-      const body = turned[seat].body;
+    const snakes = turned.map((s, seat) => {
+      // Already a corpse before this step: it stays exactly where it fell.
+      if (!s.alive) return s;
+      // A snake that died freezes where it crashed, so the intermission shows why.
+      if (dead[seat]) return { ...s, alive: false };
+      const body = s.body;
       const kept = keepTail[seat] ? body : body.slice(0, body.length - 1);
-      snakes[seat] = {
-        ...turned[seat],
+      return {
+        ...s,
         body: [heads[seat], ...kept],
         grow: keepTail[seat] ? owed[seat] - 1 : 0,
       };
-    }
+    });
 
+    const consumed = new Set(eaten.filter((i) => i >= 0));
     let rng = world.rng;
-    let pellets = world.pellets.filter((_, i) => i !== eaten[0] && i !== eaten[1]);
+    let pellets = world.pellets.filter((_, i) => !consumed.has(i));
     while (pellets.length < PELLET_COUNT) {
       const spot = pickFree(snakes, pellets, rng);
       if (spot === null) break;
@@ -423,15 +520,22 @@ export const snake: RealtimeGameDef<SnakeWorld, SnakeInput> = {
       stepIn: stepEvery,
     };
 
-    if (dead[0] || dead[1]) {
-      return endRound(next, dead[0] && dead[1] ? null : dead[0] ? 1 : 0);
+    // The round runs until one snake is left, which in a duel is the tick
+    // somebody dies and in a royale is later than that.
+    const standing = snakes.reduce((n, s) => n + (s.alive ? 1 : 0), 0);
+    if (standing <= 1) {
+      return endRound(next, standing === 1 ? snakes.findIndex((s) => s.alive) : null);
     }
     if (roundTick >= ROUND_TICKS) {
-      // Out of time: length is the tiebreak, since it's the only thing either
-      // player was doing anything about.
-      const a = snakes[0].body.length;
-      const b = snakes[1].body.length;
-      return endRound(next, a === b ? null : a > b ? 0 : 1);
+      // Out of time: length is the tiebreak, since it's the only thing anyone
+      // was doing anything about. Only the living are in the running.
+      const lengths = snakes.map((s) => (s.alive ? s.body.length : -1));
+      const best = Math.max(...lengths);
+      const leaders = lengths.reduce<Seat[]>((acc, n, seat) => {
+        if (n === best) acc.push(seat);
+        return acc;
+      }, []);
+      return endRound(next, leaders.length === 1 ? leaders[0] : null);
     }
     return next;
   },
@@ -454,33 +558,48 @@ export const snake: RealtimeGameDef<SnakeWorld, SnakeInput> = {
    * between-step interpolation covers the 50ms.
    */
   reconcile(predicted, authoritative, viewer) {
-    const pending = predicted.snakes[viewer].queue;
-    if (pending.length === 0 || authoritative.intermission > 0 || authoritative.over) {
+    const mineNow = authoritative.snakes[viewer];
+    const pending = predicted.snakes[viewer]?.queue ?? [];
+    if (
+      mineNow === undefined ||
+      pending.length === 0 ||
+      authoritative.intermission > 0 ||
+      authoritative.over
+    ) {
       return authoritative;
     }
     const round = authoritative.round;
-    let mine = authoritative.snakes[viewer];
+    let mine = mineNow;
     for (const dir of pending) mine = enqueue(mine, { dir, round }, round);
-    if (mine === authoritative.snakes[viewer]) return authoritative;
+    if (mine === mineNow) return authoritative;
 
-    const snakes: [Snake, Snake] = [authoritative.snakes[0], authoritative.snakes[1]];
+    const snakes = authoritative.snakes.slice();
     snakes[viewer] = mine;
     return { ...authoritative, snakes };
   },
 
   statusFor(world, viewer) {
+    const count = world.snakes.length;
     if (world.over) {
       if (world.winner === null) return "Match drawn";
-      return world.winner === viewer ? "You take the match" : "Your opponent takes the match";
+      if (world.winner === viewer) return "You take the match";
+      return count === 2
+        ? "Your opponent takes the match"
+        : `${seatName(world.winner)} takes the match`;
     }
     if (world.intermission > 0) {
-      if (world.lastRoundWinner === null) return "Head-on — the round is a draw";
-      return world.lastRoundWinner === viewer ? "Round won" : "Round lost";
+      if (world.lastRoundWinner === null) {
+        return count === 2 ? "Head-on — the round is a draw" : "Nobody survived the round";
+      }
+      if (world.lastRoundWinner === viewer) return "Round won";
+      return count === 2 ? "Round lost" : `${seatName(world.lastRoundWinner)} takes the round`;
     }
     const mine = world.scores[viewer];
-    const theirs = world.scores[viewer === 0 ? 1 : 0];
-    if (mine === WIN_ROUNDS - 1 && mine > theirs) return "Match point";
-    if (theirs === WIN_ROUNDS - 1 && theirs > mine) return "Match point against you";
-    return `Round ${world.round} · ${mine}–${theirs}`;
+    let best = -1;
+    for (let s = 0; s < count; s++) if (s !== viewer && world.scores[s] > best) best = world.scores[s];
+    if (mine === WIN_ROUNDS - 1 && mine > best) return "Match point";
+    if (best === WIN_ROUNDS - 1 && best > mine) return "Match point against you";
+    if (count === 2) return `Round ${world.round} · ${mine}–${world.scores[viewer === 0 ? 1 : 0]}`;
+    return `Round ${world.round} · ${world.scores.join("–")}`;
   },
 };

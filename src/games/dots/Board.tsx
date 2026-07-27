@@ -20,8 +20,15 @@ import { DB_BOXES, DB_DOTS } from "./engine";
   dot. Targets are inset from the dots by exactly half of HIT_SHORT, which means
   no two neighbouring targets ever overlap.
 
-  Colour follows the house rule: seats are red and blue, and yellow is never a
-  player — it is only ever the affordance, here the line you are about to draw.
+  Colour follows the house rule in a duel: seats are red and blue, and yellow is
+  only ever the affordance — here the line you are about to draw.
+
+  With three or four seats yellow and black become players, so both jobs yellow
+  and black were doing have to move:
+    - the affordance goes hollow — a white bar keylined in ink. No seat is ever
+      hollow (the same trick SeatMark uses), so it can't be read as a claim.
+    - the ink seat's lines carry a paper halo, lifting them off the black dot
+      lattice and frame so they read as someone's line, not as structure.
 */
 
 /** Percent of the board between two adjacent dots. */
@@ -40,7 +47,7 @@ const DOT_SIZE = "1.8%";
 /** Percent inset of a claimed box's tint from the dot lines around it. */
 const BOX_INSET = 1.5;
 
-const COLOR_WORD: [string, string] = ["Red", "Blue"];
+const COLOR_WORD = ["Red", "Blue", "Yellow", "Black"];
 
 export default function DotsBoard({
   view,
@@ -49,14 +56,17 @@ export default function DotsBoard({
   result,
   players,
   presence,
+  playerCount,
   sendMove,
   error,
 }: BoardProps<DotsState>) {
-  const oppSeat: PlayerIndex = seat === 0 ? 1 : 0;
+  /** Three or more seats spends yellow and black on players, so hints move. */
+  const multi = playerCount > 2;
+  const seats: PlayerIndex[] = Array.from({ length: playerCount }, (_, i) => i);
 
   const nameOf = (n: PlayerIndex) => players[n]?.name?.trim() || COLOR_WORD[n];
   const claimedBoxes = new Set(view.lastClaimed);
-  const remaining = DB_BOXES * DB_BOXES - view.scores[0] - view.scores[1];
+  const remaining = DB_BOXES * DB_BOXES - view.scores.reduce((a, b) => a + b, 0);
 
   function play(type: "h" | "v", r: number, c: number) {
     if (!isMyTurn || result.over) return;
@@ -108,20 +118,34 @@ export default function DotsBoard({
     let barStyle: CSSProperties;
 
     if (drawnBy !== null) {
-      // Drawn lines are the drawing seat's colour; the newest one carries a flat
-      // yellow keyline so "what just happened" is always the yellow thing.
+      // Drawn lines are the drawing seat's colour. The newest one is keylined so
+      // "what just happened" is unmissable: yellow in a duel, and a white-on-ink
+      // ring once yellow is a seat, since that ring reads on all four colours.
+      const layers: string[] = [];
+      if (multi && seatColor(drawnBy) === "var(--ink)") layers.push("0 0 0 1px var(--paper)");
+      if (isLast) {
+        layers.push(
+          ...(multi
+            ? ["0 0 0 3px var(--card)", "0 0 0 4px var(--ink)"]
+            : ["0 0 0 2px var(--accent)"])
+        );
+      }
       barClass = `pointer-events-none absolute ${thick}${isLast ? " animate-flash" : ""}`;
       barStyle = {
         ...bar,
         backgroundColor: seatColor(drawnBy),
-        boxShadow: isLast ? "0 0 0 2px var(--accent)" : undefined,
+        boxShadow: layers.length > 0 ? layers.join(", ") : undefined,
       };
     } else if (playable) {
-      // The preview is yellow, not your seat colour — yellow is the affordance.
+      // The preview is never your seat colour: yellow in a duel, and a hollow
+      // white bar when yellow is somebody's seat.
+      const hint = multi
+        ? "group-hover:bg-[var(--card)] group-focus-visible:bg-[var(--card)] " +
+          "group-hover:shadow-[0_0_0_1px_var(--ink)] group-focus-visible:shadow-[0_0_0_1px_var(--ink)]"
+        : "group-hover:bg-[var(--accent)] group-focus-visible:bg-[var(--accent)]";
       barClass =
         `pointer-events-none absolute bg-[var(--faint)] ${thin} ${grow} ` +
-        "transition-all duration-150 group-hover:bg-[var(--accent)] " +
-        "group-focus-visible:bg-[var(--accent)]";
+        `transition-all duration-150 ${hint}`;
       barStyle = bar;
     } else {
       barClass = `pointer-events-none absolute bg-[var(--faint)] ${thin}`;
@@ -152,7 +176,7 @@ export default function DotsBoard({
   let tone: "idle" | "active" | "good" = "idle";
 
   if (result.over) {
-    status = `Final — ${nameOf(0)} ${view.scores[0]}, ${nameOf(1)} ${view.scores[1]}`;
+    status = `Final — ${seats.map((n) => `${nameOf(n)} ${view.scores[n]}`).join(", ")}`;
   } else if (view.lastClaimed.length > 0) {
     const n = view.lastClaimed.length;
     const what = n === 1 ? "a box" : `${n} boxes`;
@@ -162,21 +186,34 @@ export default function DotsBoard({
   } else if (isMyTurn) {
     status = "Your line — draw any open edge";
     tone = "active";
-  } else if (!presence[oppSeat]) {
-    status = `Waiting for ${nameOf(oppSeat)} to reconnect…`;
+  } else if (!presence[view.turn]) {
+    status = `Waiting for ${nameOf(view.turn)} to reconnect…`;
   } else {
-    status = `${nameOf(oppSeat)} is drawing…`;
+    status = `${nameOf(view.turn)} is drawing…`;
   }
 
   return (
     <div className="mx-auto flex w-full max-w-[30rem] flex-col gap-3">
       {/* Scoreboard. Boxes, not lines, are what you are counting. */}
-      <Panel className="block-shadow-sm flex items-center justify-between gap-3 px-3 py-2">
-        {([0, 1] as const).map((n) => (
+      <Panel
+        className={`block-shadow-sm flex items-center justify-between px-3 py-2 ${
+          multi ? "gap-2" : "gap-3"
+        }`}
+      >
+        {seats.map((n) => (
           <div
             key={n}
             className={`flex min-w-0 items-center gap-2 ${
-              n === 1 ? "flex-row-reverse text-right" : ""
+              // The duel mirrors its two seats; three or four just read left to right.
+              !multi && n === 1 ? "flex-row-reverse text-right" : ""
+            } ${
+              // Four names is too much to scan, so the seat to move takes an ink
+              // rule — the job yellow would have done if it were still free.
+              multi
+                ? `border-b-2 ${
+                    !result.over && n === view.turn ? "border-[var(--ink)]" : "border-transparent"
+                  }`
+                : ""
             }`}
           >
             <SeatMark seat={n} size={12} />
@@ -227,14 +264,17 @@ export default function DotsBoard({
                       style={{ backgroundColor: seatColorSoft(o) }}
                     >
                       {/* The owner's token, keylined in black so it holds its
-                          edge against the soft tint of its own box. */}
+                          edge against the soft tint of its own box — in paper
+                          for the ink seat, where a black keyline does nothing. */}
                       <span
                         className="block rounded-full"
                         style={{
                           width: "36%",
                           aspectRatio: "1",
                           backgroundColor: seatColor(o),
-                          boxShadow: "inset 0 0 0 1px var(--ink)",
+                          boxShadow: `inset 0 0 0 1px ${
+                            seatColor(o) === "var(--ink)" ? "var(--paper)" : "var(--ink)"
+                          }`,
                         }}
                       />
                     </div>

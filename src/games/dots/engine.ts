@@ -1,4 +1,5 @@
 import type { GameDef, GameResult, MoveOutcome, PlayerIndex } from "../types";
+import { nextSeat } from "../types";
 
 /** Dots per side. One fewer box per side. */
 export const DB_DOTS = 5;
@@ -17,7 +18,8 @@ export type DotsState = {
   /** owner[br * DB_BOXES + bc] */
   owner: (PlayerIndex | null)[];
   turn: PlayerIndex;
-  scores: [number, number];
+  /** One entry per seat. Its length is the only record of the player count. */
+  scores: number[];
   lastMove: { type: "h" | "v"; index: number } | null;
   /** Boxes closed by the most recent move, for highlight animations. */
   lastClaimed: number[];
@@ -73,14 +75,15 @@ export const dotsAndBoxes: GameDef<DotsState, DotsMove, DotsState> = {
   tagline: "Close a box, go again",
   blurb: "Draw one line per turn. Complete the fourth side of a box and you claim it — and get another turn.",
   estMinutes: 8,
+  seats: [2, 3, 4],
 
-  createInitial(firstPlayer): DotsState {
+  createInitial(firstPlayer, _gameIndex, playerCount): DotsState {
     return {
       h: Array<PlayerIndex | null>(DB_H_COUNT).fill(null),
       v: Array<PlayerIndex | null>(DB_V_COUNT).fill(null),
       owner: Array<PlayerIndex | null>(DB_BOXES * DB_BOXES).fill(null),
       turn: firstPlayer,
-      scores: [0, 0],
+      scores: Array<number>(playerCount).fill(0),
       lastMove: null,
       lastClaimed: [],
       edgesDrawn: 0,
@@ -114,7 +117,7 @@ export const dotsAndBoxes: GameDef<DotsState, DotsMove, DotsState> = {
     edges[index] = player;
 
     const owner = state.owner.slice();
-    const scores: [number, number] = [state.scores[0], state.scores[1]];
+    const scores = state.scores.slice();
     const lastClaimed: number[] = [];
 
     for (const [br, bc] of adjacentBoxes(type, r, c)) {
@@ -126,7 +129,7 @@ export const dotsAndBoxes: GameDef<DotsState, DotsMove, DotsState> = {
       }
     }
 
-    // Closing a box earns another turn — this is why turn order isn't a simple alternation.
+    // Closing a box earns another turn — this is why turn order isn't a simple rotation.
     const claimed = lastClaimed.length > 0;
 
     return {
@@ -135,7 +138,7 @@ export const dotsAndBoxes: GameDef<DotsState, DotsMove, DotsState> = {
         h,
         v,
         owner,
-        turn: claimed ? player : player === 0 ? 1 : 0,
+        turn: claimed ? player : nextSeat(player, state.scores.length),
         scores,
         lastMove: { type, index },
         lastClaimed,
@@ -146,9 +149,10 @@ export const dotsAndBoxes: GameDef<DotsState, DotsMove, DotsState> = {
 
   result(state): GameResult {
     if (state.edgesDrawn < DB_TOTAL_EDGES) return { over: false };
-    const [a, b] = state.scores;
-    if (a === b) return { over: true, winner: null };
-    return { over: true, winner: a > b ? 0 : 1 };
+    const best = Math.max(...state.scores);
+    // Any tie at the top is a draw, however many seats share it.
+    const leaders = state.scores.filter((s) => s === best).length;
+    return { over: true, winner: leaders > 1 ? null : state.scores.indexOf(best) };
   },
 
   view(state) {

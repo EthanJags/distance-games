@@ -2,7 +2,7 @@
 
 import { useEffect, useRef } from "react";
 import { Eyebrow, Panel, StatusLine } from "@/components/ui";
-import type { Seat, StageProps } from "@/games/types";
+import { seatColor as seatCssVar, type Seat, type StageProps } from "@/games/types";
 import {
   BOARD_H,
   BOARD_W,
@@ -15,6 +15,7 @@ import {
   INTERMISSION_TICKS,
   ROUND_TICKS,
   ROWS,
+  SEAT_WORDS,
   WIN_ROUNDS,
   type Dir,
   type Snake,
@@ -45,10 +46,33 @@ const ACCENT = "#f0b510";
 const MONO = "ui-monospace, SFMono-Regular, Menlo, monospace";
 const SANS = 'system-ui, -apple-system, "Segoe UI", sans-serif';
 
-const SEAT_COLOR = [P0, P1] as const;
-const SEAT_NAME = ["RED", "BLUE"] as const;
-/** The plaques are set in lower case, so the seat needs a lower-case name too. */
-const SEAT_WORD = ["red", "blue"] as const;
+/**
+ * Four seats spend the whole palette, and two of them land on colours this
+ * game had already given a job:
+ *
+ * - **Seat 2 is yellow**, which is the pellet. Colour alone can no longer say
+ *   "food", so *shape* does: with three or more snakes a pellet stops being a
+ *   square and becomes a diamond, half the size of a body segment. Nothing
+ *   else on the board is turned 45°. Yellow bodies also gain an ink keyline,
+ *   so the seat reads as a chain of bordered plates rather than a row of loose
+ *   pellets, and the "this head is yours" ring gives up yellow entirely (see
+ *   `drawSnake`) — yellow must not mean both "you" and "take me".
+ * - **Seat 3 is ink**, which is the frame, the grid rules, the eye and the
+ *   crash mark. So the black snake inverts its own furniture: a paper keyline
+ *   round every segment keeps it from fusing with the board frame or with
+ *   another black body it happens to be lying against, and its eye and crash
+ *   cross are drawn in paper rather than ink — an ink eye on an ink head is
+ *   simply not there.
+ */
+const SEAT_COLOR = [P0, P1, ACCENT, INK] as const;
+const SEAT_NAME = ["RED", "BLUE", "YELLOW", "BLACK"] as const;
+/** Mortar between segments, where the seat colour needs breaking up. */
+const SEAT_KEYLINE: readonly (string | null)[] = [null, null, INK, PAPER];
+/** The eye and the crash cross: whatever reads on top of the seat colour. */
+const SEAT_MARK = [INK, INK, INK, PAPER] as const;
+
+/** Hot-seat clusters, in seat order. See `SCHEMES`. */
+const SEAT_KEYS = ["W A S D", "← ↑ → ↓", "I J K L", "T F G H"] as const;
 
 /** Retina is worth paying for; a 3x phone buffer is not. */
 const MAX_DPR = 2;
@@ -58,43 +82,27 @@ const INSET = 2;
 const CLOCK_Y = BOARD_Y - 8;
 
 function seatColor(seat: Seat): string {
-  return SEAT_COLOR[seat];
+  return SEAT_COLOR[seat] ?? SEAT_COLOR[0];
 }
 
 /**
- * The two clusters are read separately because hot-seat splits them. Online
- * both steer the one local snake, exactly as they always have; on a shared
- * keyboard WASD is seat 0's half and the arrows are seat 1's.
+ * Steering, one cluster per seat, keyed by `event.code` rather than
+ * `event.key`: the code is the physical key, so WASD stays a square under the
+ * left hand on AZERTY and Dvorak instead of scattering, and a shifted or
+ * accented key still steers.
+ *
+ * Online only the first two clusters are read and both drive this browser's own
+ * seat, exactly as they always have. In hot-seat each cluster is a different
+ * player: red on WASD, blue on the arrows, yellow on IJKL, black on TFGH —
+ * three of the four are a right-hand square, and TFGH is the left-hand one that
+ * doesn't collide with WASD.
  */
-function wasdToDir(code: string): Dir | null {
-  switch (code) {
-    case "KeyD":
-      return 0;
-    case "KeyS":
-      return 1;
-    case "KeyA":
-      return 2;
-    case "KeyW":
-      return 3;
-    default:
-      return null;
-  }
-}
-
-function arrowToDir(code: string): Dir | null {
-  switch (code) {
-    case "ArrowRight":
-      return 0;
-    case "ArrowDown":
-      return 1;
-    case "ArrowLeft":
-      return 2;
-    case "ArrowUp":
-      return 3;
-    default:
-      return null;
-  }
-}
+const SCHEMES: readonly Readonly<Record<string, Dir>>[] = [
+  { KeyD: 0, KeyS: 1, KeyA: 2, KeyW: 3 },
+  { ArrowRight: 0, ArrowDown: 1, ArrowLeft: 2, ArrowUp: 3 },
+  { KeyL: 0, KeyK: 1, KeyJ: 2, KeyI: 3 },
+  { KeyH: 0, KeyG: 1, KeyF: 2, KeyT: 3 },
+];
 
 export default function SnakeStage({
   worldRef,
@@ -104,11 +112,13 @@ export default function SnakeStage({
   net,
   players,
   presence,
+  playerCount,
   result,
 }: StageProps<SnakeWorld, SnakeInput>) {
   const wrapRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const hot = hotseat === true;
+  const count = Math.max(2, Math.min(SCHEMES.length, playerCount));
 
   /**
    * Presses waiting to be published, one buffer per seat. One goes out per seat
@@ -116,12 +126,12 @@ export default function SnakeStage({
    * different ticks — which is what lets the engine buffer them instead of
    * seeing only the last one.
    *
-   * They are indexed by seat rather than shared because in hot-seat both
-   * players type into this same window: a double-tap by red must not consume
-   * the turn blue asked for, and neither may inherit the other's last press.
+   * They are indexed by seat rather than shared because in hot-seat every
+   * player types into this same window: a double-tap by red must not consume
+   * the turn yellow asked for, and no seat may inherit another's last press.
    */
-  const queuesRef = useRef<[Dir[], Dir[]]>([[], []]);
-  const sentRef = useRef<[Dir | null, Dir | null]>([null, null]);
+  const queuesRef = useRef<Dir[][]>(SCHEMES.map(() => []));
+  const sentRef = useRef<(Dir | null)[]>(SCHEMES.map(() => null));
 
   /** Chrome the draw loop needs, mirrored so the loop never has to restart. */
   const hudRef = useRef({ seat, net, players, presence, result });
@@ -129,7 +139,7 @@ export default function SnakeStage({
     hudRef.current = { seat, net, players, presence, result };
   });
 
-  const opponentHere = presence[0] && presence[1];
+  const everyoneHere = presence.slice(0, count).every(Boolean);
 
   /* ------------------------------- input -------------------------------- */
 
@@ -144,17 +154,28 @@ export default function SnakeStage({
     const onKeyDown = (event: KeyboardEvent) => {
       if (isTyping(event.target)) return;
       if (event.metaKey || event.ctrlKey || event.altKey) return;
-      const wasd = wasdToDir(event.code);
-      const arrow = arrowToDir(event.code);
-      const dir = wasd ?? arrow;
-      if (dir === null) return;
+
+      // Online every steering key speaks for this browser's own seat. In
+      // hot-seat the cluster the press came from is what says who asked.
+      let asker: Seat = seat;
+      let dir: Dir | undefined;
+      if (hot) {
+        for (let s = 0; s < count; s++) {
+          const d = SCHEMES[s][event.code];
+          if (d !== undefined) {
+            asker = s;
+            dir = d;
+            break;
+          }
+        }
+      } else {
+        dir = SCHEMES[0][event.code] ?? SCHEMES[1][event.code];
+      }
+      if (dir === undefined) return;
       // Only once we know it's a steering key, so the page still scrolls otherwise.
       event.preventDefault();
       if (event.repeat) return;
 
-      // Online every steering key speaks for this browser's own seat. In
-      // hot-seat the cluster the press came from is what says who asked.
-      const asker: Seat = hot ? (wasd === null ? 1 : 0) : seat;
       const queue = queuesRef.current[asker];
       const last = queue.length > 0 ? queue[queue.length - 1] : sentRef.current[asker];
       if (dir === last) return;
@@ -165,7 +186,7 @@ export default function SnakeStage({
 
     window.addEventListener("keydown", onKeyDown, { passive: false });
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [hot, seat]);
+  }, [count, hot, seat]);
 
   /* ------------------------------ draw loop ----------------------------- */
 
@@ -193,9 +214,9 @@ export default function SnakeStage({
 
     let frame = 0;
     /** The round each seat's published input belongs to. See the reset in `draw`. */
-    const inputRound: [number, number] = [-1, -1];
-    /** Seats this browser speaks for: its own online, both on one keyboard. */
-    const driven: readonly Seat[] = hot ? [0, 1] : [seat];
+    const inputRound: number[] = SCHEMES.map(() => -1);
+    /** Seats this browser speaks for: its own online, all of them on one keyboard. */
+    const driven: readonly Seat[] = hot ? Array.from({ length: count }, (_, s) => s) : [seat];
     /** Online the seat is implicit; in hot-seat every publish must name one. */
     const publish = (input: SnakeInput, s: Seat) => {
       if (hot) setInput(input, s);
@@ -245,9 +266,25 @@ export default function SnakeStage({
      * One snake, interpolated. `alpha` is how far through the current grid step
      * we are: the head leads into the next cell by that much, and the tail —
      * unless a pellet is still being paid out — vacates its cell by the same.
+     *
+     * `scenery` is a wreck left on a live board, which only happens with three
+     * or more snakes: it is still solid, still lethal, but it is no longer a
+     * player. So it drains to grey — dark enough to read as a wall from across
+     * the board, since running into one is fatal — and keeps a keyline of whose
+     * it was. When the round ends every corpse comes back to full colour,
+     * because then it is evidence rather than furniture.
      */
-    const drawSnake = (s: Snake, idx: Seat, alpha: number, mine: boolean, eating: boolean) => {
-      const color = seatColor(idx);
+    const drawSnake = (
+      s: Snake,
+      idx: Seat,
+      alpha: number,
+      mine: boolean,
+      eating: boolean,
+      scenery: boolean
+    ) => {
+      const color = scenery ? MUTED : seatColor(idx);
+      const keyline = scenery ? seatColor(idx) : SEAT_KEYLINE[idx];
+      const mark = scenery ? PAPER : SEAT_MARK[idx];
       const n = s.body.length;
 
       for (let i = n - 1; i >= 0; i--) {
@@ -281,6 +318,11 @@ export default function SnakeStage({
 
         ctx.fillStyle = color;
         ctx.fillRect(x, y, w, h);
+        if (keyline !== null) {
+          ctx.strokeStyle = keyline;
+          ctx.lineWidth = 1.5;
+          ctx.strokeRect(x + 0.75, y + 0.75, w - 1.5, h - 1.5);
+        }
       }
 
       const head = s.body[0];
@@ -300,12 +342,12 @@ export default function SnakeStage({
         );
       }
 
-      // The eye is a black block set toward the direction of travel; it's the
-      // only mark that tells you which end is which at a glance. It rides the
+      // The eye is a block set toward the direction of travel; it's the only
+      // mark that tells you which end is which at a glance. It rides the
       // interpolated head so the two never separate.
       const d = DIRS[s.dir];
       const ride = s.alive ? alpha * CELL : 0;
-      ctx.fillStyle = INK;
+      ctx.fillStyle = mark;
       ctx.fillRect(
         hx + CELL / 2 - 4 + d.x * (6 + ride),
         hy + CELL / 2 - 4 + d.y * (6 + ride),
@@ -314,8 +356,8 @@ export default function SnakeStage({
       );
 
       if (!s.alive) {
-        // A crashed snake is struck through, so the intermission reads instantly.
-        ctx.strokeStyle = INK;
+        // A crashed snake is struck through, so the round reads instantly.
+        ctx.strokeStyle = mark;
         ctx.lineWidth = 3;
         ctx.beginPath();
         ctx.moveTo(hx + 5, hy + 5);
@@ -324,45 +366,128 @@ export default function SnakeStage({
         ctx.lineTo(hx + 5, hy + CELL - 5);
         ctx.stroke();
       } else if (mine) {
-        // Your head wears the affordance colour so you never hunt for it.
-        ctx.strokeStyle = ACCENT;
-        ctx.lineWidth = 3;
-        ctx.strokeRect(hx - 3.5 + d.x * ride, hy - 3.5 + d.y * ride, CELL + 7, CELL + 7);
+        const rx = hx - 3.5 + d.x * ride;
+        const ry = hy - 3.5 + d.y * ride;
+        if (count === 2) {
+          // A duel has yellow to spare, and it is the loudest thing on paper.
+          ctx.strokeStyle = ACCENT;
+          ctx.lineWidth = 3;
+          ctx.strokeRect(rx, ry, CELL + 7, CELL + 7);
+        } else {
+          // With a yellow snake in the match, yellow can only mean "pellet".
+          // A white ring bedded in ink reads on all four seat colours and on
+          // the paper between them, and nothing else on the board is white.
+          ctx.strokeStyle = INK;
+          ctx.lineWidth = 5;
+          ctx.strokeRect(rx, ry, CELL + 7, CELL + 7);
+          ctx.strokeStyle = CARD;
+          ctx.lineWidth = 2;
+          ctx.strokeRect(rx, ry, CELL + 7, CELL + 7);
+        }
       }
     };
 
+    /** A column's round pips, centred: a square per round needed, filled as won. */
+    const pips = (world: SnakeWorld, s: Seat, cx: number, y: number) => {
+      const size = 12;
+      const gap = 4;
+      const x = cx - (WIN_ROUNDS * size + (WIN_ROUNDS - 1) * gap) / 2;
+      for (let i = 0; i < WIN_ROUNDS; i++) {
+        const px = x + i * (size + gap);
+        if (i < world.scores[s]) {
+          ctx.fillStyle = seatColor(s);
+          ctx.fillRect(px, y, size, size);
+        } else {
+          ctx.strokeStyle = FAINT;
+          ctx.lineWidth = 2;
+          ctx.strokeRect(px + 1, y + 1, size - 2, size - 2);
+        }
+      }
+    };
+
+    /**
+     * The duel's HUD is a plate at each end of the band. Three and four seats
+     * don't fit that way, so they get equal columns instead, each headed by a
+     * colour chip — the seat name can't be set in its own colour when one seat
+     * is yellow on white and another is the same ink as every other label.
+     */
     const drawHud = (world: SnakeWorld) => {
       const hud = hudRef.current;
       const me = hud.seat;
+      const seats = world.snakes.length;
 
-      for (const s of [0, 1] as const) {
-        const right = s === 1;
-        const edge = right ? FIELD_W - 20 : 20;
-        const meta = hud.players[s];
-        const who = meta ? meta.name.slice(0, 14) : "open seat";
-        // "(you)" is a lie when both players are sitting at this keyboard.
-        const label = `${SEAT_NAME[s]} · ${who}${!hot && s === me ? " (you)" : ""}`;
-        text(label.toUpperCase(), edge, 24, INK, 11, right ? "right" : "left");
+      if (seats === 2) {
+        for (const s of [0, 1] as const) {
+          const right = s === 1;
+          const edge = right ? FIELD_W - 20 : 20;
+          const meta = hud.players[s];
+          const who = meta ? meta.name.slice(0, 14) : "open seat";
+          // "(you)" is a lie when both players are sitting at this keyboard.
+          const label = `${SEAT_NAME[s]} · ${who}${!hot && s === me ? " (you)" : ""}`;
+          text(label.toUpperCase(), edge, 24, INK, 11, right ? "right" : "left");
 
-        // Round pips: one square per round needed, filled as they're won.
-        for (let i = 0; i < WIN_ROUNDS; i++) {
-          const x = right ? FIELD_W - 20 - 14 - i * 20 : 20 + i * 20;
-          if (i < world.scores[s]) {
-            ctx.fillStyle = seatColor(s);
-            ctx.fillRect(x, 32, 14, 14);
-          } else {
-            ctx.strokeStyle = FAINT;
-            ctx.lineWidth = 2;
-            ctx.strokeRect(x + 1, 33, 12, 12);
+          // Round pips: one square per round needed, filled as they're won.
+          // They run in from each end, so the first won is the outermost.
+          for (let i = 0; i < WIN_ROUNDS; i++) {
+            const x = right ? FIELD_W - 20 - 14 - i * 20 : 20 + i * 20;
+            if (i < world.scores[s]) {
+              ctx.fillStyle = seatColor(s);
+              ctx.fillRect(x, 32, 14, 14);
+            } else {
+              ctx.strokeStyle = FAINT;
+              ctx.lineWidth = 2;
+              ctx.strokeRect(x + 1, 33, 12, 12);
+            }
           }
         }
-      }
 
-      text(`ROUND ${world.round} · FIRST TO ${WIN_ROUNDS}`, FIELD_W / 2, 24, INK, 12, "center", "700");
-      // Hot-seat has no wire, so there is no honest number to print here.
-      if (!hot) {
+        text(
+          `ROUND ${world.round} · FIRST TO ${WIN_ROUNDS}`,
+          FIELD_W / 2,
+          24,
+          INK,
+          12,
+          "center",
+          "700"
+        );
+        // Hot-seat has no wire, so there is no honest number to print here.
+        if (!hot) {
+          const rtt = hud.net.rttMs === null ? "" : ` · ${Math.round(hud.net.rttMs)} ms`;
+          text(`${hud.net.mode}${rtt}`, FIELD_W / 2, 42, MUTED, 11, "center", "500", MONO);
+        }
+      } else {
+        const colW = FIELD_W / seats;
+        for (let s = 0; s < seats; s++) {
+          const cx = colW * (s + 0.5);
+          const meta = hud.players[s];
+          const who = meta ? meta.name.slice(0, 10) : "open seat";
+          const label = `${SEAT_NAME[s]} · ${who}${!hot && s === me ? " (you)" : ""}`.toUpperCase();
+
+          // Chip plus label, centred as one group.
+          ctx.font = `600 11px ${SANS}`;
+          const w = ctx.measureText(label).width;
+          const left = cx - (w + 16) / 2;
+          ctx.fillStyle = seatColor(s);
+          ctx.fillRect(left, 10, 10, 10);
+          ctx.strokeStyle = INK;
+          ctx.lineWidth = 1;
+          ctx.strokeRect(left + 0.5, 10.5, 9, 9);
+          text(label, left + 16, 19, world.snakes[s].alive ? INK : MUTED, 11);
+
+          pips(world, s, cx, 26);
+        }
+
         const rtt = hud.net.rttMs === null ? "" : ` · ${Math.round(hud.net.rttMs)} ms`;
-        text(`${hud.net.mode}${rtt}`, FIELD_W / 2, 42, MUTED, 11, "center", "500", MONO);
+        const wire = hot ? "" : ` · ${hud.net.mode}${rtt}`;
+        text(
+          `ROUND ${world.round} · FIRST TO ${WIN_ROUNDS}${wire}`,
+          FIELD_W / 2,
+          49,
+          MUTED,
+          11,
+          "center",
+          "600"
+        );
       }
 
       // The round clock: a rule that runs out. Ticks, never wall-clock.
@@ -390,14 +515,14 @@ export default function SnakeStage({
       if (!world) return;
       const hud = hudRef.current;
       const me = hud.seat;
-      const them: Seat = me === 0 ? 1 : 0;
+      const seats = world.snakes.length;
 
       // --- input -------------------------------------------------------------
       // A fresh round respawns the snake facing a fixed direction, so the
       // direction still published from the last round is withdrawn rather than
       // left to read as a turn the instant the board opens. Every seat this
       // browser drives carries its own stamp, its own buffer and its own last
-      // published turn, so one player's presses never touch the other's.
+      // published turn, so one player's presses never touch another's.
       for (const s of driven) {
         const queue = queuesRef.current[s];
         if (world.round !== inputRound[s]) {
@@ -449,15 +574,37 @@ export default function SnakeStage({
       ctx.rect(0, BOARD_Y, BOARD_W, BOARD_H);
       ctx.clip();
 
-      // --- pellets. Yellow is never a player, so it can only mean "take me". --
+      // --- pellets ----------------------------------------------------------
+      // In a duel yellow is never a player, so a yellow square can only mean
+      // "take me". Seat 2 is yellow, so from three seats up the pellet keeps
+      // the colour but changes shape: a diamond, half a cell, is the one thing
+      // on the board that is not a square.
+      const diamond = seats > 2;
       for (const p of world.pellets) {
         const x = p.x * CELL;
         const y = BOARD_Y + p.y * CELL;
-        ctx.fillStyle = ACCENT;
-        ctx.fillRect(x + 6, y + 6, CELL - 12, CELL - 12);
-        ctx.strokeStyle = INK;
-        ctx.lineWidth = 2;
-        ctx.strokeRect(x + 5, y + 5, CELL - 10, CELL - 10);
+        if (diamond) {
+          const cx = x + CELL / 2;
+          const cy = y + CELL / 2;
+          const r = CELL / 2 - 5;
+          ctx.beginPath();
+          ctx.moveTo(cx, cy - r);
+          ctx.lineTo(cx + r, cy);
+          ctx.lineTo(cx, cy + r);
+          ctx.lineTo(cx - r, cy);
+          ctx.closePath();
+          ctx.fillStyle = ACCENT;
+          ctx.fill();
+          ctx.strokeStyle = INK;
+          ctx.lineWidth = 2;
+          ctx.stroke();
+        } else {
+          ctx.fillStyle = ACCENT;
+          ctx.fillRect(x + 6, y + 6, CELL - 12, CELL - 12);
+          ctx.strokeStyle = INK;
+          ctx.lineWidth = 2;
+          ctx.strokeRect(x + 5, y + 5, CELL - 10, CELL - 10);
+        }
       }
 
       // --- snakes -----------------------------------------------------------
@@ -472,21 +619,46 @@ export default function SnakeStage({
         const ny = s.body[0].y + d.y;
         return world.pellets.some((p) => p.x === nx && p.y === ny);
       };
+      /** A wreck on a board that is still being played is scenery, not a player. */
+      const live = world.intermission === 0 && !world.over;
 
-      // The opponent is drawn first so your own head is never underneath theirs.
-      // In hot-seat neither head is ringed: marking only seat 0's as "yours"
-      // would be wrong for the player sitting on the other half of the keyboard.
-      drawSnake(world.snakes[them], them, alpha, false, eating(world.snakes[them]));
-      drawSnake(world.snakes[me], me, alpha, !hot, eating(world.snakes[me]));
+      // Everyone else is drawn first so your own head is never underneath
+      // another's. In hot-seat no head is ringed: marking seat 0's as "yours"
+      // would be wrong for everyone else at the keyboard.
+      for (let s = 0; s < seats; s++) {
+        if (s === me) continue;
+        const other = world.snakes[s];
+        drawSnake(other, s, alpha, false, eating(other), live && !other.alive);
+      }
+      const mineSnake = world.snakes[me];
+      if (mineSnake) {
+        drawSnake(mineSnake, me, alpha, !hot, eating(mineSnake), live && !mineSnake.alive);
+      }
 
       ctx.restore();
 
       // --- overlays ---------------------------------------------------------
-      // Hot-seat has both seats filled from the first frame, so there is never
+      // Hot-seat has every seat filled from the first frame, so there is never
       // anyone to wait for. Everything else is named by colour rather than
-      // "you", since both players are reading the same screen.
-      if (!hot && (!hud.presence[0] || !hud.presence[1])) {
-        plaque("waiting for opponent", "the board opens when both seats are filled", INK);
+      // "you" as soon as there is more than one opponent to name.
+      // A duel reads its score from the viewer's side; a royale can't, so it
+      // lists every seat in seat order and lets the HUD chips do the pointing.
+      const scoreLine =
+        seats === 2
+          ? `${world.scores[me]} – ${world.scores[me === 0 ? 1 : 0]}`
+          : world.scores.slice(0, seats).join(" – ");
+      const waiting = !hot && !hud.presence.slice(0, seats).every(Boolean);
+      /** Nobody at a four-seat table is "your opponent"; name the colour. */
+      const took = (who: Seat, what: string) => `${SEAT_WORDS[who]} takes the ${what}`;
+
+      if (waiting) {
+        plaque(
+          seats > 2 ? "waiting for players" : "waiting for opponent",
+          seats > 2
+            ? "the board opens when every seat is filled"
+            : "the board opens when both seats are filled",
+          INK
+        );
       } else if (world.over || hud.result.over) {
         // The world knows first; the server's result is the backstop.
         const winner: Seat | null = world.over
@@ -497,19 +669,27 @@ export default function SnakeStage({
         plaque(
           winner === null
             ? "match drawn"
-            : hot
-              ? `${SEAT_WORD[winner]} takes the match`
-              : winner === me
+            : seats === 2 && !hot
+              ? winner === me
                 ? "you win"
-                : "you lose",
-          `${world.scores[me]} – ${world.scores[them]}`,
+                : "you lose"
+              : took(winner, "match"),
+          scoreLine,
           winner === null ? INK : seatColor(winner)
         );
       } else if (world.intermission > 0) {
         const w = world.lastRoundWinner;
         plaque(
-          w === null ? "head-on" : hot ? `${SEAT_WORD[w]} takes the round` : w === me ? "round won" : "round lost",
-          `next round in ${Math.ceil(world.intermission / 60)}…  ·  ${world.scores[me]} – ${world.scores[them]}`,
+          w === null
+            ? seats > 2
+              ? "no survivors"
+              : "head-on"
+            : seats === 2 && !hot
+              ? w === me
+                ? "round won"
+                : "round lost"
+              : took(w, "round"),
+          `next round in ${Math.ceil(world.intermission / 60)}…  ·  ${scoreLine}`,
           w === null ? INK : seatColor(w)
         );
       }
@@ -525,16 +705,18 @@ export default function SnakeStage({
       cancelAnimationFrame(frame);
       observer.disconnect();
     };
-  }, [hot, seat, setInput, worldRef]);
+  }, [count, hot, seat, setInput, worldRef]);
 
   /* -------------------------------- chrome ------------------------------- */
 
-  const status = !opponentHere
-    ? "Waiting for the other seat"
+  const status = !everyoneHere
+    ? count > 2
+      ? "Waiting for the other seats"
+      : "Waiting for the other seat"
     : result.over
       ? result.winner === null
         ? "Match drawn"
-        : hot
+        : hot || count > 2
           ? `${SEAT_NAME[result.winner]} takes the match`
           : result.winner === seat
             ? "You take the match"
@@ -544,18 +726,24 @@ export default function SnakeStage({
   return (
     <div className="mx-auto w-full max-w-[56rem]">
       <div className="mb-2 flex flex-wrap items-center justify-between gap-x-4 gap-y-1">
-        <Eyebrow>Snake Duel</Eyebrow>
-        {/* Hot-seat splits the keyboard, so each half is named in its own
-            seat's colour — nobody should have to guess which end is theirs. */}
+        <Eyebrow>Snake</Eyebrow>
+        {/* Hot-seat splits the keyboard, so every cluster is named beside its
+            own seat's colour chip — a chip rather than coloured text because
+            yellow on white and black on black both stop being readable. */}
         {hot ? (
           <span className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-[var(--muted)]">
-            <span>
-              <span className="font-semibold text-[var(--p0)]">RED</span> W A S D
-            </span>
-            <span>
-              <span className="font-semibold text-[var(--p1)]">BLUE</span> ← ↑ → ↓
-            </span>
-            <span>neither can turn back on itself</span>
+            {Array.from({ length: count }, (_, s) => (
+              <span key={s} className="flex items-center gap-1.5">
+                <span
+                  aria-hidden
+                  className="inline-block h-2.5 w-2.5 border border-[var(--ink)]"
+                  style={{ backgroundColor: seatCssVar(s) }}
+                />
+                <span className="font-semibold text-[var(--ink)]">{SEAT_NAME[s]}</span>
+                <span>{SEAT_KEYS[s]}</span>
+              </span>
+            ))}
+            <span>{count > 2 ? "nobody" : "neither"} can turn back on itself</span>
           </span>
         ) : (
           <span className="text-xs text-[var(--muted)]">
@@ -574,9 +762,12 @@ export default function SnakeStage({
             ref={canvasRef}
             aria-label={
               hot
-                ? `Snake board, ${COLS} by ${ROWS} cells. Two players on one keyboard: red steers with W, A, S and D, blue steers with the arrow keys.`
+                ? `Snake board, ${COLS} by ${ROWS} cells. ${count} players on one keyboard: ${Array.from(
+                    { length: count },
+                    (_, s) => `${SEAT_WORDS[s]} steers with ${SEAT_KEYS[s]}`
+                  ).join(", ")}.`
                 : `Snake board, ${COLS} by ${ROWS} cells. You are seat ${seat + 1}, ${
-                    seat === 0 ? "red" : "blue"
+                    SEAT_WORDS[seat] ?? "red"
                   }. Steer with the arrow keys.`
             }
             role="img"
@@ -587,14 +778,14 @@ export default function SnakeStage({
       </Panel>
 
       <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
-        <Eyebrow>Eat the yellow, grow longer</Eyebrow>
+        <Eyebrow>{count > 2 ? "Eat the yellow diamonds, grow longer" : "Eat the yellow, grow longer"}</Eyebrow>
         <Eyebrow>
           A round runs {ROUND_TICKS / 60}s · {INTERMISSION_TICKS / 60}s between rounds
         </Eyebrow>
       </div>
 
       <div className="mt-2">
-        <StatusLine tone={result.over ? "good" : opponentHere ? "idle" : "active"}>
+        <StatusLine tone={result.over ? "good" : everyoneHere ? "idle" : "active"}>
           {status}
         </StatusLine>
       </div>

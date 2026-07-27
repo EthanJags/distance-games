@@ -204,6 +204,338 @@ function BattleshipPlate() {
   );
 }
 
+/**
+ * Pong — the angle. The rally that arrived is a hairline; the rally that leaves
+ * is yellow and twice as steep, because it was taken off the tip of the paddle.
+ */
+function PongPlate() {
+  const dashes = [2, 14, 26, 38, 50, 62, 74];
+
+  return (
+    <Plate>
+      {dashes.map((y) => (
+        <rect key={y} x="78.5" y={y} width="3" height="7" fill="var(--faint)" />
+      ))}
+
+      {/* Both paddles run off an edge: the table is longer than the card. */}
+      <rect x="4" y="44" width="8" height="50" fill={RED} />
+      <rect x="148" y="-6" width="8" height="44" fill={BLUE} />
+
+      {/* Where it came from, and — off the tip, at 12,60 — where it goes. */}
+      <path d="M 148 22 L 12 60" stroke={INK} strokeWidth="2" fill="none" />
+      <path d="M 12 60 L 74 0" stroke={YELLOW} strokeWidth="4" fill="none" />
+      <circle
+        cx="52"
+        cy="40"
+        r="5"
+        fill={YELLOW}
+        className="transition-transform duration-500 group-hover:translate-x-[18px] group-hover:translate-y-[-17px]"
+      />
+    </Plate>
+  );
+}
+
+/**
+ * Circuit — the closed loop. One track with no ends, a start line you have to
+ * cross twice, and a car on each straight: the gap between them is the race.
+ */
+function RacingPlate() {
+  return (
+    <Plate>
+      {/* One stroke that returns to where it started. The far corner is off the
+          right edge, so the circuit is longer than the card. */}
+      <path
+        d="M 26 18 H 100 V 44 H 172 V 74 H 26 Z"
+        fill="none"
+        stroke={INK}
+        strokeWidth="16"
+        strokeLinejoin="miter"
+      />
+
+      {/* The line that turns a loop into a lap. */}
+      <rect x="17" y="49" width="18" height="6" fill={YELLOW} />
+
+      <rect x="64" y="13" width="16" height="10" fill={RED} />
+      <rect x="88" y="69" width="16" height="10" fill={BLUE} />
+    </Plate>
+  );
+}
+
+/**
+ * Standoff — you shoot where you face. Two fighters on their own ledges, two
+ * shots already in the air, and neither of them is at the other's height.
+ */
+function PlatformerPlate() {
+  return (
+    <Plate>
+      <rect x="0" y="28" width="54" height="7" fill={INK} />
+      <rect x="92" y="52" width="68" height="7" fill={INK} />
+      <rect x="0" y="78" width="160" height="12" fill={INK} />
+
+      {/* Each shot leaves at the shooter's own chest height and misses. */}
+      <rect x="36" y="19" width="124" height="3" fill={YELLOW} />
+      <rect x="0" y="43" width="112" height="3" fill={YELLOW} />
+
+      <rect x="26" y="14" width="10" height="14" fill={RED} />
+      <rect x="112" y="38" width="10" height="14" fill={BLUE} />
+    </Plate>
+  );
+}
+
+/**
+ * Tanks — the bank shot. The arena is a hard frame, so the line to your
+ * opponent is never the straight one. Yellow marks where the shell turned.
+ */
+function TanksPlate() {
+  return (
+    <Plate>
+      {/* Walls, thick enough to be the subject rather than the border. */}
+      <rect x="0" y="0" width="160" height="9" fill={INK} />
+      <rect x="0" y="81" width="160" height="9" fill={INK} />
+      <rect x="0" y="0" width="9" height="90" fill={INK} />
+      <rect x="151" y="0" width="9" height="90" fill={INK} />
+      <rect x="100" y="58" width="26" height="23" fill={INK} />
+
+      <polyline
+        points="26,64 151,26 95,9 47,24"
+        fill="none"
+        stroke={YELLOW}
+        strokeWidth="3"
+        strokeLinejoin="miter"
+      />
+      <rect x="147" y="22" width="8" height="8" fill={YELLOW} />
+      <rect x="91" y="5" width="8" height="8" fill={YELLOW} />
+
+      <rect x="20" y="59" width="13" height="11" fill={RED} />
+      <rect x="33" y="62" width="11" height="3" fill={INK} />
+      <rect x="34" y="21" width="13" height="11" fill={BLUE} />
+      <rect x="47" y="24" width="11" height="3" fill={INK} />
+    </Plate>
+  );
+}
+
+/**
+ * Snake Duel — the cut-off. Red has spent its whole length drawing a wall
+ * around blue. The pellet blue needed is on the outside of it.
+ */
+/* Grid geometry and the trail mark, at module scope so the two snakes below
+   are built from one definition of a cell. */
+const SN_CELL = 12;
+const snX = (c: number) => c * SN_CELL - 6;
+const snY = (r: number) => r * SN_CELL + 2;
+
+/** A run of grid cells with the head marked, so the trail has a direction. */
+function Trail({ cells, fill }: { cells: [number, number][]; fill: string }) {
+  const [hc, hr] = cells[cells.length - 1];
+  return (
+    <g>
+      {cells.map(([c, r]) => (
+        <rect key={`${c}-${r}`} x={snX(c)} y={snY(r)} width="11" height="11" fill={fill} />
+      ))}
+      <rect x={snX(hc) + 3} y={snY(hr) + 3} width="5" height="5" fill={INK} />
+    </g>
+  );
+}
+
+function SnakePlate() {
+  // Red enters off the left edge and spirals shut. Its head is the last cell.
+  const red: [number, number][] = [
+    [0, 1], [1, 1], [2, 1], [3, 1], [4, 1], [5, 1], [6, 1], [7, 1], [8, 1],
+    [8, 2], [8, 3], [8, 4], [8, 5],
+    [7, 5], [6, 5], [5, 5], [4, 5], [3, 5], [2, 5],
+    [2, 4], [2, 3], [2, 2],
+  ];
+  // Blue, still moving, one cell from a wall that wasn't there two turns ago.
+  const blue: [number, number][] = [[3, 3], [4, 3], [5, 3], [6, 3], [7, 3]];
+
+  return (
+    <Plate>
+      <Trail cells={red} fill={RED} />
+      <Trail cells={blue} fill={BLUE} />
+      <circle cx={snX(11) + 5.5} cy={snY(6) + 5.5} r="5" fill={YELLOW} />
+    </Plate>
+  );
+}
+
+/**
+ * Orbit — the bent path. The faint rule is where the shot was aimed; the black
+ * one is where the star sent it. Nothing in this game travels straight.
+ */
+function SpacewarPlate() {
+  return (
+    <Plate>
+      <circle cx="80" cy="45" r="32" fill="none" stroke="var(--faint)" strokeWidth="2" />
+
+      {/* Aim, then outcome. */}
+      <path d="M -6 66 H 166" stroke="var(--faint)" strokeWidth="2" fill="none" />
+      <path
+        d="M -6 66 C 36 66, 74 68, 96 56 C 112 47, 116 24, 112 -6"
+        fill="none"
+        stroke={INK}
+        strokeWidth="3"
+      />
+
+      <circle cx="80" cy="45" r="13" fill={YELLOW} />
+
+      <polygon points="4,58 18,66 4,74" fill={RED} />
+      <polygon points="120,6 104,15 120,22" fill={BLUE} />
+    </Plate>
+  );
+}
+
+/**
+ * Salvo — the chain. Warheads fall on a fan of fixed lines; one interceptor
+ * climbs, detonates, and its blast sets off the next. Two shots ate three.
+ */
+function MissilesPlate() {
+  const apex: [number, number] = [70, -30];
+  const targets = [2, 40, 74, 116, 150];
+
+  return (
+    <Plate>
+      {targets.map((x) => (
+        <path
+          key={x}
+          d={`M ${apex[0]} ${apex[1]} L ${x} 84`}
+          stroke={BLUE}
+          strokeWidth="2"
+          fill="none"
+        />
+      ))}
+
+      {/* The two warheads still falling. */}
+      <rect x="123" y="47" width="7" height="7" fill={BLUE} />
+      <rect x="43" y="57" width="7" height="7" fill={BLUE} />
+
+      {/* Cities, and one that black has already taken. */}
+      <rect x="-4" y="76" width="24" height="14" fill={RED} />
+      <rect x="28" y="76" width="24" height="14" fill={RED} />
+      <rect x="60" y="84" width="24" height="6" fill={INK} />
+      <rect x="92" y="76" width="24" height="14" fill={RED} />
+      <rect x="124" y="76" width="24" height="14" fill={RED} />
+
+      <rect x="86.5" y="36" width="3" height="48" fill={YELLOW} />
+      <circle cx="88" cy="36" r="16" fill={YELLOW} />
+      <circle cx="46" cy="18" r="10" fill={YELLOW} />
+    </Plate>
+  );
+}
+
+/**
+ * Volley — the arc. The ball strobed along one parabola: up off the dome, over
+ * the net, and down onto the floor, which is the only thing that ends a rally.
+ */
+function VolleyPlate() {
+  // y = 0.01997 (x - 88)^2 + 12 — the same curve the ball actually flies.
+  const trace = [36, 48, 60, 72, 84, 96, 108, 120, 132].map(
+    (x) => [x, 0.01997 * (x - 88) ** 2 + 12] as const,
+  );
+
+  return (
+    <Plate>
+      <rect x="0" y="80" width="160" height="10" fill={INK} />
+      <rect x="76" y="30" width="5" height="50" fill={INK} />
+
+      {/* Half-discs: the one shape in this game that is genuinely round. */}
+      <path d="M -6 80 A 22 22 0 0 1 38 80 Z" fill={RED} />
+      <path d="M 90 80 A 18 18 0 0 1 126 80 Z" fill={BLUE} />
+
+      {trace.map(([x, y]) => (
+        <circle key={x} cx={x} cy={y} r="2.6" fill={YELLOW} />
+      ))}
+      <circle cx="144" cy="75" r="5" fill={YELLOW} />
+    </Plate>
+  );
+}
+
+/**
+ * Fuse — the cross. A maze of blocks, hard ones you can't move and soft ones
+ * you can, and a blast that only travels along the two axes it was lit on.
+ */
+function BomberPlate() {
+  const cell = 16;
+  const px = (c: number) => c * cell - 4;
+  const py = (r: number) => r * cell - 3;
+  const key = (c: number, r: number) => `${c},${r}`;
+
+  // Cleared by the blast, plus the cell blue is standing in.
+  const clear = new Set([
+    key(4, 0), key(4, 1), key(4, 2), key(4, 3), key(4, 4),
+    key(2, 2), key(3, 2), key(5, 2), key(6, 2),
+    key(6, 4),
+  ]);
+
+  const blocks = [];
+  for (let c = 0; c < 10; c++) {
+    for (let r = 0; r < 6; r++) {
+      if (clear.has(key(c, r))) continue;
+      const hard = c % 2 === 1 && r % 2 === 1;
+      if (!hard && (c + r * 3) % 3 === 0) continue;
+      blocks.push(
+        <rect
+          key={key(c, r)}
+          x={px(c)}
+          y={py(r)}
+          width="15"
+          height="15"
+          fill={hard ? INK : "var(--faint)"}
+        />,
+      );
+    }
+  }
+
+  return (
+    <Plate>
+      {blocks}
+
+      <g className="origin-center transition-transform duration-300 group-hover:scale-105">
+        <rect x={px(2)} y={py(2)} width={cell * 4 + 15} height="15" fill={YELLOW} />
+        <rect x={px(4)} y={py(0)} width="15" height={cell * 4 + 15} fill={YELLOW} />
+      </g>
+
+      {/* Red is in the arm. Blue is one block off it. */}
+      <circle cx={px(4) + 7.5} cy={py(4) + 7.5} r="5.5" fill={RED} />
+      <circle cx={px(6) + 7.5} cy={py(4) + 7.5} r="5.5" fill={BLUE} />
+    </Plate>
+  );
+}
+
+/**
+ * Derby — the fifty-fifty. Two cars, one ball, and a goal mouth behind each of
+ * them. Everything in the frame is aimed at the middle. Hover resolves it.
+ */
+function SoccerPlate() {
+  return (
+    <Plate>
+      <circle cx="80" cy="45" r="26" fill="none" stroke="var(--faint)" strokeWidth="2" />
+      <rect x="79" y="0" width="2" height="90" fill="var(--faint)" />
+
+      {/* Goal mouths: posts out of each edge, the gap between them the target. */}
+      <rect x="0" y="22" width="12" height="6" fill={INK} />
+      <rect x="0" y="62" width="12" height="6" fill={INK} />
+      <rect x="148" y="22" width="12" height="6" fill={INK} />
+      <rect x="148" y="62" width="12" height="6" fill={INK} />
+
+      <g transform="rotate(30 50 24)">
+        <rect x="42" y="18.5" width="16" height="11" fill={RED} />
+        <rect x="55" y="18.5" width="3" height="11" fill={INK} />
+      </g>
+      <g transform="rotate(30 112 66)">
+        <rect x="104" y="60.5" width="16" height="11" fill={BLUE} />
+        <rect x="104" y="60.5" width="3" height="11" fill={INK} />
+      </g>
+
+      <circle
+        cx="80"
+        cy="45"
+        r="7"
+        fill={YELLOW}
+        className="transition-transform duration-500 group-hover:translate-x-[26px]"
+      />
+    </Plate>
+  );
+}
+
 /** Fallback for a game registered without a plate of its own. */
 function GenericPlate({ index }: { index: number }) {
   const color = [RED, BLUE, YELLOW][index % 3];
@@ -220,6 +552,16 @@ const PLATES: Record<string, () => React.JSX.Element> = {
   connect4: Connect4Plate,
   dots: DotsPlate,
   battleship: BattleshipPlate,
+  pong: PongPlate,
+  racing: RacingPlate,
+  platformer: PlatformerPlate,
+  tanks: TanksPlate,
+  snake: SnakePlate,
+  spacewar: SpacewarPlate,
+  missiles: MissilesPlate,
+  volley: VolleyPlate,
+  bomber: BomberPlate,
+  soccer: SoccerPlate,
 };
 
 export function GamePlate({ id, index }: { id: string; index: number }) {

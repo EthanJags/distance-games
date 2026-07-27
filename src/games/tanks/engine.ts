@@ -1,12 +1,16 @@
 import type { GameResult, PlayerIndex, RealtimeGameDef, Seat } from "@/games/types";
 
 /* ------------------------------------------------------------------ *
- * Tanks — a top-down arena duel.
+ * Tanks — a top-down arena brawl for two, three or four crews.
  *
  * The whole game is the ricochet: shells are fast, cheap to fire, and
  * bounce twice before they die, so the arena's blocks are cover and
  * bank shots in equal measure. A shell that has bounced will happily
  * kill the tank that fired it.
+ *
+ * Two seats is the duel it has always been, down to the mirrored arena.
+ * Three and four are a free-for-all: last hull standing takes it, and
+ * a wreck sits out the rest of the match while the others fight on.
  *
  * Everything here is pure: no Math.random, no clock, no module state
  * that changes. Both peers run `step` on their own machine sixty times
@@ -37,11 +41,56 @@ export const WALLS: readonly Rect[] = [
   { x: FIELD_W - WALL, y: WALL, w: WALL, h: FIELD_H - WALL * 2 },
 ];
 
+const CX = FIELD_W / 2;
+const CY = FIELD_H / 2;
+
+export type Spawn = { x: number; y: number; hull: number };
+
 /** Seat 0 starts on the left facing in, seat 1 on the right facing back. */
-export const SPAWNS: readonly { x: number; y: number; hull: number }[] = [
+export const SPAWNS: readonly Spawn[] = [
   { x: 92, y: FIELD_H / 2, hull: 0 },
   { x: FIELD_W - 92, y: FIELD_H / 2, hull: Math.PI },
 ];
+
+/** sin 60°, written out so three-seat geometry never touches a trig call. */
+const SIN60 = 0.8660254037844386;
+/** Radius of the three-seat ring. Every hull is this far from the centre. */
+const RING_3 = 250;
+
+/**
+ * Three seats sit on the corners of an equilateral triangle about the centre:
+ * every pair is the same distance apart, every hull the same distance from the
+ * middle, and each one starts pointed at it. Seat 0 keeps the left-hand berth
+ * it has in the duel.
+ */
+const SPAWNS_3: readonly Spawn[] = [
+  { x: CX - RING_3, y: CY, hull: 0 },
+  { x: CX + RING_3 / 2, y: CY - RING_3 * SIN60, hull: (Math.PI * 2) / 3 },
+  { x: CX + RING_3 / 2, y: CY + RING_3 * SIN60, hull: (-Math.PI * 2) / 3 },
+];
+
+/**
+ * Four seats take a corner each, mirrored about both centre lines — so every
+ * berth is congruent to every other, the same way the duel's two halves are.
+ * Each hull starts on the diagonal, looking into the middle.
+ */
+const SPAWNS_4: readonly Spawn[] = [
+  { x: 118, y: 128, hull: Math.PI / 4 },
+  { x: FIELD_W - 118, y: 128, hull: (Math.PI * 3) / 4 },
+  { x: 118, y: FIELD_H - 128, hull: -Math.PI / 4 },
+  { x: FIELD_W - 118, y: FIELD_H - 128, hull: (-Math.PI * 3) / 4 },
+];
+
+/** Seat counts this game accepts. Anything else is read as the duel. */
+export function seatCount(playerCount: number | undefined): number {
+  return playerCount === 3 || playerCount === 4 ? playerCount : 2;
+}
+
+/** Where each hull starts, for a match of `playerCount` seats. */
+export function spawnsFor(playerCount: number | undefined): readonly Spawn[] {
+  const count = seatCount(playerCount);
+  return count === 3 ? SPAWNS_3 : count === 4 ? SPAWNS_4 : SPAWNS;
+}
 
 /* -------------------------------- constants -------------------------------- */
 
@@ -136,7 +185,8 @@ export type TanksWorld = {
   nextShellId: number;
   /** Rolled from the seed in `createWorld`, then never changed. */
   obstacles: Rect[];
-  tanks: [Tank, Tank];
+  /** One per seat. Its length is the match's seat count — nothing else stores it. */
+  tanks: Tank[];
   shells: Shell[];
   sparks: Spark[];
   over: boolean;
@@ -183,17 +233,141 @@ function boxHits(x: number, y: number, s: Rect): boolean {
 
 /* --------------------------------- the arena -------------------------------- */
 
+type Roll = (lo: number, hi: number) => number;
+type Coin = () => boolean;
+
+/** Unit vectors from the centre to the three berths. */
+const DIR_3: readonly (readonly [number, number])[] = [
+  [-1, 0],
+  [0.5, -SIN60],
+  [0.5, SIN60],
+];
+
 /**
- * Rolls the block layout. Mirrored about the centre line so neither seat gets
- * the better half, and everything stays clear of both spawn corridors — the
- * variety is in where the cover sits, not in whether you can get out of the box.
+ * Three seats. Every block is a square placed by bearing and radius, and the
+ * bearings come in threes 120° apart, so each crew pulls out of its berth into
+ * the same geometry: a shield ahead of it, and a block on the rim in each of the
+ * two gaps to its neighbours.
  */
-function makeArena(seed: number): { rng: number; obstacles: Rect[] } {
+function triangleArena(roll: Roll, coin: Coin): Rect[] {
+  const obstacles: Rect[] = [];
+  const block = (dx: number, dy: number, radius: number, side: number) => {
+    obstacles.push({
+      x: Math.round(CX + dx * radius - side / 2),
+      y: Math.round(CY + dy * radius - side / 2),
+      w: side,
+      h: side,
+    });
+  };
+
+  const shieldR = roll(112, 152);
+  const shieldS = roll(46, 66);
+  const flankR = roll(196, 238);
+  const flankS = roll(52, 76);
+  // A berth's shield sits on its own bearing; the rim blocks sit on the
+  // opposite one, which is exactly the gap between the other two berths.
+  for (const [dx, dy] of DIR_3) {
+    block(dx, dy, shieldR, shieldS);
+    block(-dx, -dy, flankR, flankS);
+  }
+
+  // The middle is either open ground or a hub, equidistant from all three.
+  if (coin()) {
+    const side = roll(58, 92);
+    obstacles.push({ x: CX - side / 2, y: CY - side / 2, w: side, h: side });
+  }
+  return obstacles;
+}
+
+/**
+ * Four seats. A motif is rolled for the top-left quarter and reflected into the
+ * other three, so the arena is mirrored about both centre lines — the duel's
+ * fairness argument, run twice.
+ */
+function quarteredArena(roll: Roll, coin: Coin): Rect[] {
+  const quarter: Rect[] = [];
+
+  // A pillar between the berth and the middle, and a bar across its inner
+  // corner: an L of cover with a lane past either end of it.
+  const pillarX = roll(196, 246);
+  const pillarY = roll(62, 110);
+  const pillarH = roll(96, 150);
+  quarter.push({ x: pillarX, y: pillarY, w: 26, h: pillarH });
+
+  const barX = roll(92, 146);
+  const barY = roll(198, 238);
+  const barW = roll(76, 116);
+  quarter.push({ x: barX, y: barY, w: barW, h: 26 });
+
+  const obstacles: Rect[] = [];
+  for (const r of quarter) {
+    const mx = FIELD_W - r.x - r.w;
+    const my = FIELD_H - r.y - r.h;
+    obstacles.push(r);
+    obstacles.push({ x: mx, y: r.y, w: r.w, h: r.h });
+    obstacles.push({ x: r.x, y: my, w: r.w, h: r.h });
+    obstacles.push({ x: mx, y: my, w: r.w, h: r.h });
+  }
+
+  // The middle is a cross or a ring of four. Both are unchanged by either
+  // mirror, so neither quarter can claim it.
+  if (coin()) {
+    const spineH = roll(150, 230);
+    const spineW = roll(150, 230);
+    obstacles.push({ x: CX - 13, y: CY - spineH / 2, w: 26, h: spineH });
+    obstacles.push({ x: CX - spineW / 2, y: CY - 13, w: spineW, h: 26 });
+  } else {
+    const gap = roll(34, 62);
+    const side = roll(46, 74);
+    for (const sx of [-1, 1]) {
+      for (const sy of [-1, 1]) {
+        obstacles.push({
+          x: sx < 0 ? CX - gap - side : CX + gap,
+          y: sy < 0 ? CY - gap - side : CY + gap,
+          w: side,
+          h: side,
+        });
+      }
+    }
+  }
+  return obstacles;
+}
+
+/**
+ * Rolls the block layout for the seat count the match holds.
+ *
+ * Fairness is symmetry, and which symmetry is available depends on the seats.
+ * Two and four seats get mirrors — reflecting an axis-aligned rect leaves it
+ * axis-aligned, so every berth is exactly congruent to every other. Three
+ * cannot: a rect turned 120° is no longer axis-aligned, and this engine's
+ * collision is boxes all the way down. So three seats get the closest thing —
+ * the *positions* laid out with exact three-fold rotation about the centre, and
+ * every block a square, which is the least directional shape a box can be. What
+ * is left over is a square's own 30° of twist relative to each seat's line of
+ * approach, and the outer wall being a rectangle rather than a circle.
+ *
+ * In every layout the blocks stay clear of the spawn berths — the variety is in
+ * where the cover sits, not in whether you can get out of the box.
+ */
+function makeArena(seed: number, playerCount: number): { rng: number; obstacles: Rect[] } {
   let rng = seed;
   const roll = (lo: number, hi: number) => {
     rng = nextRng(rng);
     return Math.round(lo + unit(rng) * (hi - lo));
   };
+  const coin = () => {
+    rng = nextRng(rng);
+    return unit(rng) < 0.5;
+  };
+
+  if (playerCount === 3) {
+    const obstacles = triangleArena(roll, coin);
+    return { rng, obstacles };
+  }
+  if (playerCount === 4) {
+    const obstacles = quarteredArena(roll, coin);
+    return { rng, obstacles };
+  }
 
   const half: Rect[] = [];
 
@@ -228,8 +402,7 @@ function makeArena(seed: number): { rng: number; obstacles: Rect[] } {
   return { rng, obstacles };
 }
 
-function makeTank(seat: PlayerIndex): Tank {
-  const spawn = SPAWNS[seat];
+function makeTank(spawn: Spawn): Tank {
   return {
     x: spawn.x,
     y: spawn.y,
@@ -246,7 +419,12 @@ function makeTank(seat: PlayerIndex): Tank {
 
 /* ------------------------------- tank update -------------------------------- */
 
-function stepTank(t0: Tank, seat: PlayerIndex, input: TanksInput, solids: Rect[], dt: number): Tank {
+function stepTank(t0: Tank, spawn: Spawn, input: TanksInput, solids: Rect[], dt: number): Tank {
+  // Out of hulls: a wreck. It never drives, fires or returns again, and the
+  // free-for-all carries on around it. In a duel this branch is unreachable —
+  // the match is already over on the tick a seat runs out.
+  if (t0.lives <= 0) return { ...t0 };
+
   const t: Tank = { ...t0 };
 
   if (t.reload > 0) t.reload -= 1;
@@ -256,7 +434,6 @@ function stepTank(t0: Tank, seat: PlayerIndex, input: TanksInput, solids: Rect[]
     t.respawn -= 1;
     t.speed = 0;
     if (t.respawn === 0) {
-      const spawn = SPAWNS[seat];
       t.x = spawn.x;
       t.y = spawn.y;
       t.hull = spawn.hull;
@@ -361,21 +538,23 @@ export const tanks: RealtimeGameDef<TanksWorld, TanksInput> = {
   name: "Tanks",
   tagline: "Bank it off the wall",
   blurb:
-    "A top-down duel in a walled arena. Drive the hull, aim the turret where you like, and fire shells that ricochet twice — including back into you. Three lives each.",
+    "A top-down free-for-all in a walled arena, two to four crews. Drive the hull, aim the turret where you like, and fire shells that ricochet twice — including back into you. Three lives each, last hull standing.",
   estMinutes: 6,
+  seats: [2, 3, 4],
 
   dt: 1 / 60,
   width: FIELD_W,
   height: FIELD_H,
 
-  createWorld(seed) {
-    const arena = makeArena((seed | 0) === 0 ? 0x9e3779b9 | 0 : seed | 0);
+  createWorld(seed, playerCount) {
+    const count = seatCount(playerCount);
+    const arena = makeArena((seed | 0) === 0 ? 0x9e3779b9 | 0 : seed | 0, count);
     return {
       tick: 0,
       rng: arena.rng,
       nextShellId: 1,
       obstacles: arena.obstacles,
-      tanks: [makeTank(0), makeTank(1)],
+      tanks: spawnsFor(count).map(makeTank),
       shells: [],
       sparks: [],
       over: false,
@@ -419,29 +598,28 @@ export const tanks: RealtimeGameDef<TanksWorld, TanksInput> = {
     };
 
     const statics: Rect[] = [...WALLS, ...world.obstacles];
+    const seats = world.tanks.length;
+    const spawns = spawnsFor(seats);
 
-    // Each hull collides against the *other hull's start-of-tick* box, so the
-    // two are resolved symmetrically instead of whoever moved first winning.
-    const tanksOut: [Tank, Tank] = [world.tanks[0], world.tanks[1]];
-    for (let i = 0; i < 2; i++) {
-      const seat: PlayerIndex = i === 0 ? 0 : 1;
-      const other = world.tanks[seat === 0 ? 1 : 0];
-      const solids =
-        other.respawn > 0
-          ? statics
-          : [
-              ...statics,
-              { x: other.x - TANK_R, y: other.y - TANK_R, w: TANK_R * 2, h: TANK_R * 2 },
-            ];
-      tanksOut[seat] = stepTank(world.tanks[seat], seat, inputs[seat], solids, dt);
+    // Each hull collides against every *other hull's start-of-tick* box, so
+    // they're resolved symmetrically instead of whoever moved first winning.
+    const tanksOut: Tank[] = [...world.tanks];
+    for (let seat = 0; seat < seats; seat++) {
+      const solids = [...statics];
+      for (let j = 0; j < seats; j++) {
+        if (j === seat) continue;
+        const other = world.tanks[j];
+        if (other.respawn > 0) continue;
+        solids.push({ x: other.x - TANK_R, y: other.y - TANK_R, w: TANK_R * 2, h: TANK_R * 2 });
+      }
+      tanksOut[seat] = stepTank(world.tanks[seat], spawns[seat], inputs[seat], solids, dt);
     }
 
     // Firing. A new shell doesn't travel until the next tick, so a point-blank
     // shot can't teleport past its target.
     let nextShellId = world.nextShellId;
     const spawned: Shell[] = [];
-    for (let i = 0; i < 2; i++) {
-      const seat: PlayerIndex = i === 0 ? 0 : 1;
+    for (let seat = 0; seat < seats; seat++) {
       const t = tanksOut[seat];
       if (!inputs[seat]?.fire || t.respawn > 0 || t.reload > 0) continue;
       const dx = Math.cos(t.turret);
@@ -461,7 +639,7 @@ export const tanks: RealtimeGameDef<TanksWorld, TanksInput> = {
 
     // Shell integration, substepped fine enough that nothing crosses a 26px
     // block in one go and nothing reflects off the far face of a wall.
-    const killed: [boolean, boolean] = [false, false];
+    const killed: boolean[] = world.tanks.map(() => false);
     const shells: Shell[] = [];
     for (const b0 of world.shells) {
       const b: Shell = { ...b0, life: b0.life - 1 };
@@ -476,8 +654,7 @@ export const tanks: RealtimeGameDef<TanksWorld, TanksInput> = {
         b.x += b.vx * sdt;
         b.y += b.vy * sdt;
 
-        for (let j = 0; j < 2 && alive; j++) {
-          const seat: PlayerIndex = j === 0 ? 0 : 1;
+        for (let seat = 0; seat < seats && alive; seat++) {
           const t = tanksOut[seat];
           if (t.respawn > 0 || t.invuln > 0 || killed[seat]) continue;
           // Your own shell is inert until it has bounced. That makes the bank
@@ -515,8 +692,7 @@ export const tanks: RealtimeGameDef<TanksWorld, TanksInput> = {
     }
     for (const b of spawned) shells.push(b);
 
-    for (let i = 0; i < 2; i++) {
-      const seat: PlayerIndex = i === 0 ? 0 : 1;
+    for (let seat = 0; seat < seats; seat++) {
       if (!killed[seat]) continue;
       const t = { ...tanksOut[seat] };
       t.lives -= 1;
@@ -528,16 +704,29 @@ export const tanks: RealtimeGameDef<TanksWorld, TanksInput> = {
     const tick = world.tick + 1;
     let over = false;
     let winner: PlayerIndex | null = null;
-    const out0 = tanksOut[0].lives <= 0;
-    const out1 = tanksOut[1].lives <= 0;
-    if (out0 || out1) {
+    // Last hull standing takes it. Nobody standing — everyone left burned on the
+    // same tick — is the draw the duel already models when two shells trade.
+    const standing: PlayerIndex[] = [];
+    for (let seat = 0; seat < seats; seat++) if (tanksOut[seat].lives > 0) standing.push(seat);
+    if (standing.length <= 1) {
       over = true;
-      winner = out0 && out1 ? null : out0 ? 1 : 0;
+      winner = standing.length === 1 ? standing[0] : null;
     } else if (tick >= MATCH_TICKS) {
-      // Time called: whoever has more hull left takes it, else it's a draw.
+      // Time called: whoever has most hull left takes it, and a tie at the top
+      // is a draw.
       over = true;
-      winner =
-        tanksOut[0].lives === tanksOut[1].lives ? null : tanksOut[0].lives > tanksOut[1].lives ? 0 : 1;
+      let best = -1;
+      let bestSeat: PlayerIndex | null = null;
+      for (let seat = 0; seat < seats; seat++) {
+        const lives = tanksOut[seat].lives;
+        if (lives > best) {
+          best = lives;
+          bestSeat = seat;
+        } else if (lives === best) {
+          bestSeat = null;
+        }
+      }
+      winner = bestSeat;
     }
 
     return {
@@ -577,7 +766,7 @@ export const tanks: RealtimeGameDef<TanksWorld, TanksInput> = {
       Math.abs(auth.y - pred.y) > 140;
     if (diverged) return authoritative;
 
-    const tanksOut: [Tank, Tank] = [authoritative.tanks[0], authoritative.tanks[1]];
+    const tanksOut: Tank[] = [...authoritative.tanks];
     tanksOut[viewer] = {
       ...auth,
       x: pred.x,
@@ -595,8 +784,13 @@ export const tanks: RealtimeGameDef<TanksWorld, TanksInput> = {
       return world.winner === viewer ? "The arena is yours." : "You're out of hulls.";
     }
     const me = world.tanks[viewer];
+    if (me.lives <= 0) return "Out of hulls — watching it out.";
     if (me.respawn > 0) return `Rebuilding in ${Math.ceil(me.respawn / 60)}…`;
-    const them = world.tanks[viewer === 0 ? 1 : 0];
-    return `${me.lives} ${me.lives === 1 ? "hull" : "hulls"} left · opponent has ${them.lives}`;
+    const mine = `${me.lives} ${me.lives === 1 ? "hull" : "hulls"} left`;
+    if (world.tanks.length === 2) {
+      return `${mine} · opponent has ${world.tanks[viewer === 0 ? 1 : 0].lives}`;
+    }
+    const rivals = world.tanks.filter((t, seat) => seat !== viewer && t.lives > 0).length;
+    return `${mine} · ${rivals} ${rivals === 1 ? "rival" : "rivals"} still in it`;
   },
 };

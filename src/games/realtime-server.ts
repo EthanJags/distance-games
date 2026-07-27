@@ -35,6 +35,9 @@ export function realtimeServerGame(
     tagline: def.tagline,
     blurb: def.blurb,
     estMinutes: def.estMinutes,
+    // Carried through, or the landing page would offer every realtime game as
+    // two-player only: the shelf reads this wrapper, never the engine behind it.
+    seats: def.seats,
 
     createInitial(firstPlayer, gameIndex): RealtimeRecord {
       // Derived, never random: `createInitial` must be pure, and both peers

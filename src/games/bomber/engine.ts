@@ -1,18 +1,23 @@
 import type { GameResult, PlayerIndex, RealtimeGameDef, Seat } from "@/games/types";
 
 /* ------------------------------------------------------------------ *
- * Fuse — a two-player Bomberman duel.
+ * Fuse — Bomberman for two, three or four.
  *
  * Everything here is pure: no Math.random, no clock, no module state
- * that changes. Both peers run `step` sixty times a second on their own
+ * that changes. Every peer runs `step` sixty times a second on their own
  * machine, so a single stray random or a shared counter shows up as the
- * two screens quietly disagreeing about who is still alive.
+ * screens quietly disagreeing about who is still alive.
  *
  * Two things need care that pong doesn't have: the tile grid and the
  * bomb list are containers, so every tick copies them rather than
  * writing into the world it was handed. Bomb ids come from a counter in
  * the world. Chance — soft-block layout, what drops out of one — pulls
  * from the world's xorshift.
+ *
+ * Seat count lives in the world, as `bombers.length`. Nothing here
+ * assumes two: a bomb's pass list is as long as the field has bombers,
+ * and the match ends when one is left standing — or nobody is, which a
+ * four-way chain detonation makes a real outcome rather than a curio.
  * ------------------------------------------------------------------ */
 
 /* ---- field -------------------------------------------------------------- */
@@ -35,11 +40,31 @@ export const SOFT = 1;
 export const HARD = 2;
 export type Tile = typeof EMPTY | typeof SOFT | typeof HARD;
 
-/** Top-left and bottom-right, mirrored so neither seat gets a better corner. */
+/**
+ * One corner each, taken in diagonal pairs: the first two are the top-left and
+ * bottom-right of the old duel, so a two-player game is laid out exactly as it
+ * always was, and seats 2 and 3 fill the other diagonal. Adding a third player
+ * never moves the first two.
+ */
 export const SPAWN_CELLS: readonly [number, number][] = [
   [1, 1],
   [COLS - 2, ROWS - 2],
+  [COLS - 2, 1],
+  [1, ROWS - 2],
 ];
+
+/** As many bombers as there are corners. */
+export const MAX_SEATS = SPAWN_CELLS.length;
+
+/** Each corner opens looking down the long axis, across the arena. */
+const SPAWN_FACING: readonly (0 | 1 | 2 | 3)[] = [1, 3, 3, 1];
+
+/** Clamps whatever the room asked for to a seat count this arena can hold. */
+function seatCount(playerCount: number): number {
+  const n = Math.floor(playerCount);
+  if (!Number.isFinite(n) || n < 2) return 2;
+  return n > MAX_SEATS ? MAX_SEATS : n;
+}
 
 /* ---- tuning ------------------------------------------------------------- */
 
@@ -98,10 +123,11 @@ export type Bomb = {
   /** Snapshotted at drop time, so a later pickup doesn't grow a live bomb. */
   radius: number;
   /**
-   * Seats currently allowed to walk through it. Set for the owner at drop —
-   * you're standing on the thing — and cleared the moment they step off.
+   * Seats currently allowed to walk through it, one flag per seat in the match.
+   * Set for the owner at drop — you're standing on the thing — and cleared the
+   * moment they step off.
    */
-  pass: [boolean, boolean];
+  pass: boolean[];
 };
 
 /** `axis`: 0 the blast centre, 1 a horizontal arm, 2 a vertical arm. */
@@ -135,7 +161,8 @@ export type BomberWorld = {
   nextBombId: number;
   /** Row-major, `COLS * ROWS` long. Copied every tick — never written in place. */
   tiles: Tile[];
-  bombers: [Bomber, Bomber];
+  /** One per seat, indexed by seat. Its length is the match's seat count. */
+  bombers: Bomber[];
   bombs: Bomb[];
   flames: Flame[];
   powerups: Powerup[];
@@ -305,9 +332,14 @@ function nudge(
 
 /* ---- construction ------------------------------------------------------- */
 
-/** Spawn corners stay walkable: nobody may be bricked in before the first move. */
-function nearSpawn(cx: number, cy: number): boolean {
-  for (const [sx, sy] of SPAWN_CELLS) {
+/**
+ * Spawn corners stay walkable: nobody may be bricked in before the first move.
+ * Only the corners actually in play are cleared, so a two-player maze is rolled
+ * exactly as it was before the other two corners existed.
+ */
+function nearSpawn(cx: number, cy: number, seats: number): boolean {
+  for (let s = 0; s < seats; s++) {
+    const [sx, sy] = SPAWN_CELLS[s];
     if (Math.abs(cx - sx) + Math.abs(cy - sy) <= 2) return true;
   }
   return false;
@@ -318,8 +350,7 @@ function makeBomber(seat: PlayerIndex): Bomber {
   return {
     x: cx * CELL + CELL / 2,
     y: cy * CELL + CELL / 2,
-    // Both start looking across the arena at each other.
-    facing: seat === 0 ? 1 : 3,
+    facing: SPAWN_FACING[seat],
     lives: MAX_LIVES,
     deaths: 0,
     bombCap: START_BOMBS,
@@ -350,14 +381,16 @@ export const bomber: RealtimeGameDef<BomberWorld, BomberInput> = {
   name: "Fuse",
   tagline: "Blast a path, don't stand in it",
   blurb:
-    "Two bombers in one maze. Blow through the soft blocks for longer blasts and more bombs, then trap your opponent in a cross of flame — three lives each, and the walls close in if you stall.",
+    "Two to four bombers in one maze. Blow through the soft blocks for longer blasts and more bombs, then trap the others in a cross of flame — three lives each, and the walls close in if you stall.",
   estMinutes: 6,
+  seats: [2, 3, 4],
 
   dt: 1 / 60,
   width: FIELD_W,
   height: FIELD_H,
 
-  createWorld(seed) {
+  createWorld(seed, playerCount) {
+    const seats = seatCount(playerCount);
     let rng = (seed | 0) === 0 ? 0x9e3779b9 | 0 : seed | 0;
     const tiles: Tile[] = new Array<Tile>(COLS * ROWS).fill(EMPTY);
 
@@ -372,7 +405,7 @@ export const bomber: RealtimeGameDef<BomberWorld, BomberInput> = {
     // Soft blocks last, in a fixed scan order so both peers roll the same maze.
     for (let cy = 1; cy < ROWS - 1; cy++) {
       for (let cx = 1; cx < COLS - 1; cx++) {
-        if (tiles[cellIndex(cx, cy)] !== EMPTY || nearSpawn(cx, cy)) continue;
+        if (tiles[cellIndex(cx, cy)] !== EMPTY || nearSpawn(cx, cy, seats)) continue;
         rng = nextRng(rng);
         if (unit(rng) < SOFT_DENSITY) tiles[cellIndex(cx, cy)] = SOFT;
       }
@@ -383,7 +416,7 @@ export const bomber: RealtimeGameDef<BomberWorld, BomberInput> = {
       rng,
       nextBombId: 1,
       tiles,
-      bombers: [makeBomber(0), makeBomber(1)],
+      bombers: Array.from({ length: seats }, (_, s) => makeBomber(s)),
       bombs: [],
       flames: [],
       powerups: [],
@@ -402,18 +435,17 @@ export const bomber: RealtimeGameDef<BomberWorld, BomberInput> = {
     if (world.over) return world;
 
     const tick = world.tick + 1;
+    const seats = world.bombers.length;
     let rng = world.rng;
     let nextBombId = world.nextBombId;
 
     // Containers get copied up front: the guest re-steps from snapshots it must
-    // be able to hand back to us unchanged.
+    // be able to hand back to us unchanged. `pass` is a container too, one flag
+    // per seat, so it is sliced rather than shared.
     const tiles: Tile[] = world.tiles.slice();
     const powerups: Powerup[] = [...world.powerups];
-    let bombs: Bomb[] = world.bombs.map((b) => ({
-      ...b,
-      pass: [b.pass[0], b.pass[1]] as [boolean, boolean],
-    }));
-    const bombers: [Bomber, Bomber] = [{ ...world.bombers[0] }, { ...world.bombers[1] }];
+    let bombs: Bomb[] = world.bombs.map((b) => ({ ...b, pass: b.pass.slice() }));
+    const bombers: Bomber[] = world.bombers.map((b) => ({ ...b }));
 
     /* -- sudden death: one wall drops along the spiral ---------------------- */
 
@@ -430,8 +462,7 @@ export const bomber: RealtimeGameDef<BomberWorld, BomberInput> = {
 
     /* -- bombers: timers, movement, drops ----------------------------------- */
 
-    for (let s = 0; s < 2; s++) {
-      const seat = (s === 0 ? 0 : 1) as PlayerIndex;
+    for (let seat = 0; seat < seats; seat++) {
       const me = bombers[seat];
       const input = inputs[seat] ?? NO_INPUT;
 
@@ -446,7 +477,7 @@ export const bomber: RealtimeGameDef<BomberWorld, BomberInput> = {
             const [sx, sy] = SPAWN_CELLS[seat];
             me.x = sx * CELL + CELL / 2;
             me.y = sy * CELL + CELL / 2;
-            me.facing = seat === 0 ? 1 : 3;
+            me.facing = SPAWN_FACING[seat];
             me.invuln = INVULN_TICKS;
             // Anything already sitting on the corner is walked out of, not into.
             for (const b of bombs) {
@@ -498,7 +529,8 @@ export const bomber: RealtimeGameDef<BomberWorld, BomberInput> = {
             owner: seat,
             fuse: FUSE_TICKS,
             radius: me.radius,
-            pass: [seat === 0, seat === 1],
+            // Only the seat standing on it may walk off it.
+            pass: bombers.map((_, i) => i === seat),
           });
         }
       }
@@ -506,8 +538,7 @@ export const bomber: RealtimeGameDef<BomberWorld, BomberInput> = {
 
     // A bomb turns solid for you the instant you're clear of it.
     for (const b of bombs) {
-      for (let s = 0; s < 2; s++) {
-        const seat = (s === 0 ? 0 : 1) as PlayerIndex;
+      for (let seat = 0; seat < seats; seat++) {
         if (!b.pass[seat]) continue;
         const who = bombers[seat];
         if (!overlapsCell(who.x, who.y, b.cx, b.cy)) b.pass[seat] = false;
@@ -576,8 +607,7 @@ export const bomber: RealtimeGameDef<BomberWorld, BomberInput> = {
 
     /* -- pickups, then deaths ----------------------------------------------- */
 
-    for (let s = 0; s < 2; s++) {
-      const seat = (s === 0 ? 0 : 1) as PlayerIndex;
+    for (let seat = 0; seat < seats; seat++) {
       const me = bombers[seat];
       if (me.respawn > 0 || me.lives <= 0) continue;
 
@@ -604,10 +634,19 @@ export const bomber: RealtimeGameDef<BomberWorld, BomberInput> = {
       }
     }
 
-    const out0 = bombers[0].lives <= 0;
-    const out1 = bombers[1].lives <= 0;
-    const over = out0 || out1;
-    const winner: PlayerIndex | null = !over ? null : out0 && out1 ? null : out0 ? 1 : 0;
+    // Every seat's death is resolved above before anyone is counted out, so a
+    // chain that takes the last two bombers on one tick leaves nobody standing
+    // — with four players and bombs setting each other off, that is a real
+    // outcome and not a curiosity. Nobody standing is a draw.
+    let survivors = 0;
+    let lastStanding: PlayerIndex | null = null;
+    for (let seat = 0; seat < seats; seat++) {
+      if (bombers[seat].lives <= 0) continue;
+      survivors += 1;
+      lastStanding = seat;
+    }
+    const over = survivors <= 1;
+    const winner: PlayerIndex | null = survivors === 1 ? lastStanding : null;
 
     return {
       tick,
@@ -638,6 +677,8 @@ export const bomber: RealtimeGameDef<BomberWorld, BomberInput> = {
   reconcile(predicted, authoritative, viewer) {
     const auth = authoritative.bombers[viewer];
     const pred = predicted.bombers[viewer];
+    // A snapshot from a match with a different seat count is not ours to blend.
+    if (!auth || !pred) return authoritative;
 
     const diverged =
       auth.respawn > 0 ||
@@ -648,7 +689,7 @@ export const bomber: RealtimeGameDef<BomberWorld, BomberInput> = {
       Math.abs(auth.y - pred.y) > CELL * 2;
     if (diverged) return authoritative;
 
-    const bombers: [Bomber, Bomber] = [authoritative.bombers[0], authoritative.bombers[1]];
+    const bombers: Bomber[] = authoritative.bombers.slice();
     bombers[viewer] = {
       ...auth,
       x: pred.x,
@@ -661,13 +702,27 @@ export const bomber: RealtimeGameDef<BomberWorld, BomberInput> = {
 
   statusFor(world, viewer) {
     if (world.over) {
-      if (world.winner === null) return "Caught in the same blast — a draw.";
+      if (world.winner === null) {
+        return world.bombers.length === 2
+          ? "Caught in the same blast — a draw."
+          : "Nobody walked out of that one — a draw.";
+      }
       return world.winner === viewer ? "The maze is yours." : "You're out of lives.";
     }
     const me = world.bombers[viewer];
+    if (!me) return null;
     if (me.respawn > 0) return `Back in ${Math.ceil(me.respawn / 60)}…`;
     if (world.closing > 0) return "Sudden death — the walls are coming in.";
-    const them = world.bombers[viewer === 0 ? 1 : 0];
-    return `${me.lives} ${me.lives === 1 ? "life" : "lives"} left · opponent has ${them.lives}`;
+    const lives = `${me.lives} ${me.lives === 1 ? "life" : "lives"} left`;
+    if (world.bombers.length === 2) {
+      return `${lives} · opponent has ${world.bombers[viewer === 0 ? 1 : 0].lives}`;
+    }
+    // Past a duel the interesting number is how many are still in it, not each
+    // rival's tally — that lives in the HUD, which has room for it.
+    const rivals = world.bombers.reduce(
+      (n, b, s) => (s !== viewer && b.lives > 0 ? n + 1 : n),
+      0
+    );
+    return `${lives} · ${rivals} ${rivals === 1 ? "rival" : "rivals"} still standing`;
   },
 };
