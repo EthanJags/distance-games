@@ -1,4 +1,4 @@
-import type { Metadata } from "next";
+import type { Metadata, Viewport } from "next";
 import { DM_Mono, Jost } from "next/font/google";
 import "./globals.css";
 
@@ -23,6 +23,19 @@ export const metadata: Metadata = {
   title: "Distance Games — two players, one board, any distance",
   description:
     "Play Connect Four, Dots & Boxes, and Battleship with someone anywhere in the world. Share a link, play in real time.",
+};
+
+/**
+ * `viewportFit: "cover"` so the masthead bar reaches the edge on a notched
+ * phone, and zoom is left enabled — a game you can't pinch is a game somebody
+ * can't read, and the double-tap problem it would solve is already handled by
+ * `touch-action: none` on the canvases and the pads.
+ */
+export const viewport: Viewport = {
+  width: "device-width",
+  initialScale: 1,
+  viewportFit: "cover",
+  themeColor: "#f0ebdf",
 };
 
 export default function RootLayout({ children }: Readonly<{ children: React.ReactNode }>) {

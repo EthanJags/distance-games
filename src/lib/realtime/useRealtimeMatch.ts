@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { NetStatus, RealtimeGameDef, Seat } from "@/games/types";
-import { createPeer, type PeerHandle } from "./peer";
+import { createMesh, type MeshHandle } from "./mesh";
 
 /**
  * The netcode every realtime game shares. Games supply a pure `step`; this owns
@@ -22,7 +22,12 @@ const INPUT_HZ = 30;
 /** Never advance more than this in one frame, or a tab-switch explodes the sim. */
 const MAX_FRAME_SECONDS = 0.25;
 
-type HostMessage = { t: "s"; w: unknown; i: unknown; n: number };
+/**
+ * The host publishes the world plus *everyone's* latest input, not just its
+ * own. A guest predicts forward from a snapshot, and predicting with a stale
+ * view of the third and fourth players is exactly how four screens drift apart.
+ */
+type HostMessage = { t: "s"; w: unknown; is: unknown[]; n: number };
 type GuestMessage = { t: "i"; i: unknown };
 
 export type RealtimeMatchOptions = {
@@ -52,8 +57,9 @@ export function useRealtimeMatch<W, I>(
 
   const worldRef = useRef<W>(game.createWorld(seed, playerCount));
   const localInputRef = useRef<I>(game.emptyInput());
-  const remoteInputRef = useRef<I>(game.emptyInput());
-  const peerRef = useRef<PeerHandle | null>(null);
+  /** Every seat's latest input, indexed by seat. The local seat's slot is authoritative here. */
+  const inputsRef = useRef<I[]>(Array.from({ length: playerCount }, () => game.emptyInput()));
+  const meshRef = useRef<MeshHandle | null>(null);
   const reportedRef = useRef(false);
   const [net, setNet] = useState<NetStatus>({ mode: "connecting", rttMs: null });
 
@@ -76,9 +82,10 @@ export function useRealtimeMatch<W, I>(
 
   /** Rebuild the world whenever the server hands us a new round or seed. */
   useEffect(() => {
-    worldRef.current = gameRef.current.createWorld(seed, playerCount);
-    localInputRef.current = gameRef.current.emptyInput();
-    remoteInputRef.current = gameRef.current.emptyInput();
+    const def = gameRef.current;
+    worldRef.current = def.createWorld(seed, playerCount);
+    localInputRef.current = def.emptyInput();
+    inputsRef.current = Array.from({ length: playerCount }, () => def.emptyInput());
     reportedRef.current = false;
   }, [seed, round, playerCount]);
 
@@ -88,22 +95,31 @@ export function useRealtimeMatch<W, I>(
     // so this doesn't need to touch state.
     if (!opponentPresent) return;
 
-    const peer = createPeer({
+    const mesh = createMesh({
       seat,
-      opponentPresent,
+      playerCount,
       sendSignal,
       onStatus: setNet,
-      onMessage: (message) => {
+      onMessage: (from, message) => {
         const msg = message as HostMessage | GuestMessage | null;
         if (!msg || typeof msg !== "object") return;
 
         if (msg.t === "i" && isHost) {
-          remoteInputRef.current = msg.i as I;
+          // Trust the link it arrived on for whose input this is, never a seat
+          // claimed inside the payload — that would let one guest drive another.
+          inputsRef.current[from] = msg.i as I;
           return;
         }
         if (msg.t === "s" && !isHost) {
           const authoritative = msg.w as W;
-          remoteInputRef.current = msg.i as I;
+          const incoming = msg.is as I[] | undefined;
+          if (Array.isArray(incoming)) {
+            for (let i = 0; i < inputsRef.current.length; i++) {
+              // Our own input is fresher locally than it is in a snapshot that
+              // has already made a round trip.
+              if (i !== seat && incoming[i] !== undefined) inputsRef.current[i] = incoming[i];
+            }
+          }
           const def = gameRef.current;
           worldRef.current = def.reconcile
             ? def.reconcile(worldRef.current, authoritative, seat)
@@ -112,18 +128,15 @@ export function useRealtimeMatch<W, I>(
       },
     });
 
-    peerRef.current = peer.handle;
-    const detach = onSignal((from, data) => {
-      if (from === seat) return;
-      void peer.receiveSignal(data);
-    });
+    meshRef.current = mesh.handle;
+    const detach = onSignal((from, data) => mesh.receiveSignal(from, data));
 
     return () => {
       detach();
-      peer.handle.close();
-      peerRef.current = null;
+      mesh.handle.close();
+      meshRef.current = null;
     };
-  }, [seat, isHost, opponentPresent, sendSignal, onSignal]);
+  }, [seat, isHost, playerCount, opponentPresent, sendSignal, onSignal]);
 
   // --- the loop ------------------------------------------------------------
   useEffect(() => {
@@ -145,9 +158,9 @@ export function useRealtimeMatch<W, I>(
       if (overRef.current || !opponentPresent) return;
 
       accumulator += elapsed;
-      const inputs: [I, I] = isHost
-        ? [localInputRef.current, remoteInputRef.current]
-        : [remoteInputRef.current, localInputRef.current];
+      // The local seat always steps with what this keyboard did on this frame.
+      inputsRef.current[seat] = localInputRef.current;
+      const inputs = inputsRef.current;
 
       let steps = 0;
       while (accumulator >= def.dt && steps < 8) {
@@ -159,7 +172,7 @@ export function useRealtimeMatch<W, I>(
       // than spiral trying to catch up.
       if (accumulator > def.dt * 8) accumulator = 0;
 
-      const peer = peerRef.current;
+      const mesh = meshRef.current;
 
       if (isHost) {
         // Only the host decides the match is over, and only says so once.
@@ -170,27 +183,29 @@ export function useRealtimeMatch<W, I>(
         }
 
         sinceSnapshot += elapsed;
-        if (peer && sinceSnapshot >= 1 / SNAPSHOT_HZ) {
+        if (mesh && sinceSnapshot >= 1 / SNAPSHOT_HZ) {
           sinceSnapshot = 0;
-          peer.send({
+          mesh.broadcast({
             t: "s",
             w: worldRef.current,
-            i: localInputRef.current,
+            is: [...inputsRef.current],
             n: ++sequence,
           } satisfies HostMessage);
         }
       } else {
         sinceInput += elapsed;
-        if (peer && sinceInput >= 1 / INPUT_HZ) {
+        if (mesh && sinceInput >= 1 / INPUT_HZ) {
           sinceInput = 0;
-          peer.send({ t: "i", i: localInputRef.current } satisfies GuestMessage);
+          // Only the host needs a guest's input, and in a star it is the only
+          // peer a guest is connected to anyway.
+          mesh.broadcast({ t: "i", i: localInputRef.current } satisfies GuestMessage);
         }
       }
     };
 
     frame = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(frame);
-  }, [isHost, opponentPresent]);
+  }, [isHost, seat, opponentPresent]);
 
   return useMemo(
     () => ({

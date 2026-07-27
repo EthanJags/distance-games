@@ -1,6 +1,7 @@
 "use client";
 
 import { createElement, useCallback, useMemo } from "react";
+import { TouchControls } from "@/components/TouchControls";
 import { Panel } from "@/components/ui";
 import { getStage } from "@/games/stages";
 import type { RealtimeRecord } from "@/games/realtime-server";
@@ -85,15 +86,21 @@ export function RealtimeSurface({
     );
   }
 
-  return createElement(stage, {
-    worldRef: worldRef as never,
-    seat,
-    isHost,
-    setInput: setInput as never,
-    net,
-    playerCount: seatCount,
-    players,
-    presence,
-    result,
-  });
+  return (
+    <>
+      {createElement(stage, {
+        worldRef: worldRef as never,
+        seat,
+        isHost,
+        setInput: setInput as never,
+        net,
+        playerCount: seatCount,
+        players,
+        presence,
+        result,
+      })}
+      {/* Synthesises key events, so the stage above needs no touch code. */}
+      <TouchControls />
+    </>
+  );
 }

@@ -2,6 +2,7 @@
 
 import Link from "next/link";
 import { createElement } from "react";
+import { TouchControls } from "@/components/TouchControls";
 import { Button, Eyebrow, Panel, SeatMark, StatusLine } from "@/components/ui";
 import { getBoard } from "@/games/boards";
 import { getGame } from "@/games/registry";
@@ -132,6 +133,8 @@ function LocalRealtime({ gameId, seatCount }: { gameId: string; seatCount: numbe
           playerCount: seatCount,
           result,
         } as never)}
+        {/* Synthesises each seat's own keys, so no stage needs touch code. */}
+        <TouchControls hotseatSeats={seatCount} />
       </div>
       <Outcome result={result} players={players} onPlayAgain={playAgain} />
     </Shell>

@@ -119,7 +119,7 @@ export function Lobby({ games }: { games: GameCard[] }) {
     "placeholder:text-[var(--muted)] focus:bg-[var(--accent-soft)]";
 
   return (
-    <main className="mx-auto w-full max-w-[70rem] px-6 pb-24">
+    <main className="mx-auto w-full max-w-[70rem] px-4 pb-24 sm:px-6">
       {/* ---- masthead ----------------------------------------------------- */}
       <div className="flex items-center justify-between gap-4 border-b-2 border-[var(--ink)] py-3.5">
         <Eyebrow className="text-[var(--ink)]">Distance Games</Eyebrow>
