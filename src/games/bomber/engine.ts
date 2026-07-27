@@ -379,8 +379,8 @@ export function isOpen(world: BomberWorld, cx: number, cy: number): boolean {
 const BOT_CLEAR = 9999;
 /** Ticks of daylight the bot wants before it will set foot on a cell. */
 const BOT_MARGIN = 30;
-/** How far the searches look. Past this it isn't a plan, it's a wander. */
-const BOT_DEPTH = 10;
+/** How far the searches look. The arena's longest corridor walk, near enough. */
+const BOT_DEPTH = 24;
 
 /** Does this bomb's cross reach that cell? Arms stop at hard, and on soft. */
 function botReaches(tiles: Tile[], b: Bomb, cx: number, cy: number): boolean {
@@ -462,11 +462,14 @@ function botDanger(world: BomberWorld, extra: Bomb | null): Int16Array {
 }
 
 /**
- * Breadth-first over walkable cells, stopping at the first one `want` takes.
- * Returns which way to step out of the start cell.
+ * Breadth-first over walkable cells, for the best cell `rank` scores above
+ * zero. Returns which way to step out of the start cell.
  *
- * A cell that will be burning by the time the walk arrives is not walked
- * through: the timing is the point here, not the geometry.
+ * Two things it is careful about. A cell that will be burning by the time the
+ * walk arrives is not walked through — the timing is the point here, not the
+ * geometry. And it takes the best goal rather than the first: stopping at the
+ * nearest one means a bomber in a fresh maze spends the whole match opening
+ * blocks under its own feet and never goes looking for anybody.
  */
 function botWalk(
   world: BomberWorld,
@@ -474,7 +477,7 @@ function botWalk(
   bombAt: Uint8Array,
   start: number,
   ticksPerCell: number,
-  want: (cell: number, dist: number) => boolean
+  rank: (cell: number, dist: number) => number
 ): number {
   const size = COLS * ROWS;
   const from = new Int16Array(size).fill(-1);
@@ -484,16 +487,19 @@ function botWalk(
   let tail = 0;
   queue[tail++] = start;
   dist[start] = 0;
+  let goal = -1;
+  let best = 0;
 
   while (head < tail) {
     const cell = queue[head++];
     const d = dist[cell];
-    if (d > 0 && want(cell, d)) {
-      // Back down the chain to the step that leaves the start cell.
-      let c = cell;
-      while (from[c] !== start) c = from[c];
-      const dx = (c % COLS) - (start % COLS);
-      return dx === 1 ? 1 : dx === -1 ? 3 : c > start ? 2 : 0;
+    // Nearest first, so a later cell has to be strictly better to displace one.
+    if (d > 0) {
+      const score = rank(cell, d);
+      if (score > best) {
+        best = score;
+        goal = cell;
+      }
     }
     if (d >= BOT_DEPTH) continue;
     const cx = cell % COLS;
@@ -505,13 +511,22 @@ function botWalk(
       const nc = cellIndex(nx, ny);
       if (dist[nc] >= 0) continue;
       if (world.tiles[nc] !== EMPTY || bombAt[nc] === 1) continue;
-      if (danger[nc] <= (d + 1) * ticksPerCell + BOT_MARGIN) continue;
+      // The walk is costed at a third over the book rate: cornering, the lane
+      // nudge and a rival in the doorway all make a cell take longer than the
+      // arithmetic says, and every one of those overruns is a death.
+      if (danger[nc] <= (d + 1) * ticksPerCell * 1.35 + BOT_MARGIN) continue;
       dist[nc] = d + 1;
       from[nc] = cell;
       queue[tail++] = nc;
     }
   }
-  return -1;
+
+  if (goal < 0) return -1;
+  // Back down the chain to the step that leaves the start cell.
+  let c = goal;
+  while (from[c] !== start) c = from[c];
+  const dx = (c % COLS) - (start % COLS);
+  return dx === 1 ? 1 : dx === -1 ? 3 : c > start ? 2 : 0;
 }
 
 /* ---- the game ----------------------------------------------------------- */
@@ -835,11 +850,42 @@ export const bomber: RealtimeGameDef<BomberWorld, BomberInput> = {
     const bombAt = new Uint8Array(COLS * ROWS);
     for (const b of world.bombs) bombAt[cellIndex(b.cx, b.cy)] = 1;
 
+    // The nearest rival, as the crow flies. Both the digging and the retreat
+    // are aimed at it: a bomber that always takes the nearest block and the
+    // nearest bolt-hole works a hole around its own corner all match and never
+    // meets anybody.
+    let markX = -1;
+    let markY = -1;
+    let markD = Infinity;
+    for (let j = 0; j < world.bombers.length; j++) {
+      if (j === seat) continue;
+      const other = world.bombers[j];
+      if (other.lives <= 0 || other.respawn > 0) continue;
+      const ox = cellOf(other.x);
+      const oy = cellOf(other.y);
+      const d = Math.abs(ox - cx) + Math.abs(oy - cy);
+      if (d >= markD) continue;
+      markD = d;
+      markX = ox;
+      markY = oy;
+    }
+    /** Ground worth being on, on a scale that keeps ties in walking order. */
+    const toward = (c: number, r: number): number =>
+      markX < 0 ? 1 : 1 + Math.max(0, 24 - Math.abs(markX - c) - Math.abs(markY - r)) / 30;
+
     let dir = -1;
-    const cornered = danger[here] <= BOT_MARGIN;
+    // Standing anywhere a blast will reach is standing in it: a fuse is 2.4
+    // seconds and a cell takes most of half of one to cross, so "leave when it
+    // is about to go off" is "leave too late". The bomb it dropped last tick
+    // is what puts it here, and this is the line that makes it run.
+    const cornered = danger[here] < BOT_CLEAR;
     if (cornered) {
-      // Standing in a cross. Nothing else matters until it is out of one.
-      dir = botWalk(world, danger, bombAt, here, ticksPerCell, (cell) => danger[cell] === BOT_CLEAR);
+      // Ground the cross cannot reach, nearest first but leaning toward the
+      // mark — a retreat that always goes backwards gives away every yard the
+      // last bomb bought.
+      dir = botWalk(world, danger, bombAt, here, ticksPerCell, (cell) =>
+        danger[cell] === BOT_CLEAR ? toward(cell % COLS, (cell - (cell % COLS)) / COLS) : 0
+      );
       if (dir < 0) {
         // Walled in with no clear cell in reach: take the one that burns last.
         let latest = danger[here];
@@ -886,8 +932,9 @@ export const bomber: RealtimeGameDef<BomberWorld, BomberInput> = {
         if (worth) {
           const after = botDanger(world, hypo);
           input.drop =
-            botWalk(world, after, bombAt, here, ticksPerCell, (cell) => after[cell] === BOT_CLEAR) >=
-            0;
+            botWalk(world, after, bombAt, here, ticksPerCell, (cell) =>
+              after[cell] === BOT_CLEAR ? 1 : 0
+            ) >= 0;
         }
       }
 
@@ -895,22 +942,30 @@ export const bomber: RealtimeGameDef<BomberWorld, BomberInput> = {
       // tick that takes rather than laying the bomb somewhere it didn't plan.
       if (!input.drop) {
         dir = botWalk(world, danger, bombAt, here, ticksPerCell, (cell) => {
+          // Somewhere a blast will reach is not somewhere to be going, however
+          // good the reason: walking through one is a risk it takes, standing
+          // in one is the mistake this whole bot exists not to make.
+          if (danger[cell] !== BOT_CLEAR) return 0;
           const c = cell % COLS;
           const r = (cell - c) / COLS;
-          for (const [dx, dy] of DIRS) {
-            const nx = c + dx;
-            const ny = r + dy;
-            if (nx < 0 || ny < 0 || nx >= COLS || ny >= ROWS) continue;
-            if (world.tiles[cellIndex(nx, ny)] === SOFT) return true;
-          }
-          for (const u of world.powerups) if (u.cx === c && u.cy === r) return true;
+          // A rival is worth crossing the arena for; a pickup is worth a
+          // detour; a soft block is only worth taking if it is on the way.
           for (let j = 0; j < world.bombers.length; j++) {
             if (j === seat) continue;
             const other = world.bombers[j];
             if (other.lives <= 0 || other.respawn > 0) continue;
-            if (cellOf(other.x) === c && cellOf(other.y) === r) return true;
+            if (cellOf(other.x) === c && cellOf(other.y) === r) return 3;
           }
-          return false;
+          for (const u of world.powerups) if (u.cx === c && u.cy === r) return 2;
+          for (const [dx, dy] of DIRS) {
+            const nx = c + dx;
+            const ny = r + dy;
+            if (nx < 0 || ny < 0 || nx >= COLS || ny >= ROWS) continue;
+            if (world.tiles[cellIndex(nx, ny)] !== SOFT) continue;
+            // Between two blocks worth opening, the one nearer the mark wins.
+            return toward(c, r);
+          }
+          return 0;
         });
       }
     }

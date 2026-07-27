@@ -295,8 +295,12 @@ const BOT_PANIC_TICKS = 22;
 const BOT_BURN_ERR = 34;
 /** It stops correcting the orbit below this, so a real emergency still has fuel. */
 const BOT_FUEL_FLOOR = 28;
-/** Nose-on-target tolerance for pulling the trigger, radians. */
-const BOT_FIRE_CONE = 0.13;
+/**
+ * Nose-on-target tolerance for pulling the trigger, radians — on top of the
+ * angle the hull itself subtends at that range, which is the honest width of
+ * the shot. A far target has to be lined up properly; a close one does not.
+ */
+const BOT_FIRE_CONE = 0.12;
 /** Don't waste a torpedo on a shot whose line passes this close to the star. */
 const BOT_STAR_SHADOW = STAR_R + 34;
 
@@ -682,13 +686,12 @@ export const spacewar: RealtimeGameDef<SpacewarWorld, SpacewarInput> = {
     // The lead. A torpedo carries the ship's own momentum, so the shot's
     // relative velocity is the nose at TORPEDO_SPEED and the lead is a
     // straight-line one; gravity bends it, and that is a miss the bot earns.
-    const foe = world.ships[seat === 0 ? 1 : 0];
-    const relX = wrapDelta(foe.x - s.x, FIELD_W);
-    const relY = wrapDelta(foe.y - s.y, FIELD_H);
+    const relX = wrapDelta(foeShip.x - s.x, FIELD_W);
+    const relY = wrapDelta(foeShip.y - s.y, FIELD_H);
     const range = Math.sqrt(relX * relX + relY * relY);
-    const lead = Math.min(range / TORPEDO_SPEED, TORPEDO_LIFE / 120);
-    const aimX = relX + (foe.vx - s.vx) * lead;
-    const aimY = relY + (foe.vy - s.vy) * lead;
+    const flight = Math.min(range / TORPEDO_SPEED, TORPEDO_LIFE / 120);
+    const aimX = relX + (foeShip.vx - s.vx) * flight;
+    const aimY = relY + (foeShip.vy - s.vy) * flight;
     const aimAngle = Math.atan2(aimY, aimX);
 
     // Burning wins the nose when there is a burn; the gun gets it otherwise.
@@ -712,10 +715,11 @@ export const spacewar: RealtimeGameDef<SpacewarWorld, SpacewarInput> = {
       thrust: correcting && Math.abs(delta) < 0.3,
       fire:
         s.reload === 0 &&
-        foe.respawn === 0 &&
-        foe.invuln === 0 &&
+        foeShip.respawn === 0 &&
+        foeShip.invuln === 0 &&
         !shaded &&
-        Math.abs(normalizeAngle(aimAngle - s.heading)) < BOT_FIRE_CONE,
+        Math.abs(normalizeAngle(aimAngle - s.heading)) <
+          BOT_FIRE_CONE + Math.atan2(SHIP_R, Math.max(range, SHIP_R)),
       hyper: false,
     };
   },

@@ -322,6 +322,12 @@ const BOT_DODGE_RANGE = 190;
  * that and took ten minutes to land three hits.
  */
 const BOT_STANDOFF = 130;
+/**
+ * Closer than this and there is no shot to take: the muzzle is already past
+ * them. Standing inside someone is the one position this gun cannot answer, so
+ * it steps off rather than shooting at their back.
+ */
+const BOT_MIN_GAP = 46;
 
 function clamp(v: number, lo: number, hi: number): number {
   return v < lo ? lo : v > hi ? hi : v;
@@ -556,7 +562,7 @@ export const platformer: RealtimeGameDef<PlatformerWorld, PlatformerInput> = {
    * it: cross its face and it has to walk back the other way before it can
    * answer, and it dodges by jumping, which does nothing at point-blank range.
    */
-  bot(world, seat) {
+  bot(world, seat, tick) {
     const idle: PlatformerInput = { left: false, right: false, jump: false, shoot: false };
     const me = world.fighters[seat];
     if (world.over || me.respawn > 0) return idle;
@@ -575,26 +581,34 @@ export const platformer: RealtimeGameDef<PlatformerWorld, PlatformerInput> = {
     const lane = them.respawn === 0 && level && botClearLane(myCx, theirCx, myCy);
     const facing = (theirCx - myCx) * me.facing > 0;
 
-    // Dodge: a bullet on our own line is a hit unless the feet leave it.
+    // Dodge: a bullet on our own line is a hit unless the feet leave it. But
+    // with a loaded gun and the rival in the open, it trades instead — two of
+    // these jumping over each other's fire never land a shot at all.
     let wantJump = false;
-    for (const b of world.bullets) {
-      if (b.owner === seat) continue;
-      if (b.y < me.y || b.y > me.y + PLAYER_H) continue;
-      if ((myCx - b.x) * b.vx <= 0) continue; // travelling away
-      if (Math.abs(b.x - myCx) > BOT_DODGE_RANGE) continue;
-      wantJump = true;
-      break;
+    if (!(lane && facing && me.cooldown === 0)) {
+      for (const b of world.bullets) {
+        if (b.owner === seat) continue;
+        if (b.y < me.y || b.y > me.y + PLAYER_H) continue;
+        if ((myCx - b.x) * b.vx <= 0) continue; // travelling away
+        if (Math.abs(b.x - myCx) > BOT_DODGE_RANGE) continue;
+        wantJump = true;
+        break;
+      }
     }
 
-    // Two of these in a mirrored arena plant at the same instant, trade shot
-    // for shot and draw every match. The range each seat will open fire from
-    // is offset so the mirror breaks.
-    const reach = 420 - (seat % 2) * 150;
+    // Two of these in a mirrored arena settle at the same range, dodge the
+    // same bullet on the same tick and never land anything. So it works the
+    // range on a four-second beat, offset by seat: one is closing while the
+    // other opens. Off the tick rather than off the seat, or whichever seat
+    // drew the shorter range would simply win every match.
+    const pressing = (Math.floor(tick / 240) + seat) % 2 === 0;
+    const reach = pressing ? 420 : 270;
+    const standoff = BOT_STANDOFF + (pressing ? 0 : 70);
 
     const gap = theirCx - myCx;
     // Hold the standoff whatever else is going on — including while they are
     // down, or it parks on the respawn point and shoots over their head.
-    let targetX = theirCx - (gap >= 0 ? 1 : -1) * BOT_STANDOFF;
+    let targetX = theirCx - (gap >= 0 ? 1 : -1) * standoff;
     let planted = false;
     if (rise > BOT_TIER) {
       const ledge = botLedge(me, theirCx);
@@ -610,15 +624,23 @@ export const platformer: RealtimeGameDef<PlatformerWorld, PlatformerInput> = {
         targetX = toLeft < under.x + under.w - myCx ? under.x - 40 : under.x + under.w + 40;
       }
     } else if (lane && Math.abs(gap) < reach) {
-      // Standing still is also what holds the barrel on them — facing follows
-      // the last step taken, so walking is the one thing that spoils the aim.
-      planted = facing;
+      // A clear lane is stood in, not given up: backing away from someone
+      // walking at you with the trigger down turns your back to them, and a
+      // bot that turns its back never faces front again — walking away is
+      // facing away, which is no shot, which is more walking away.
+      planted = Math.abs(gap) > BOT_MIN_GAP;
+      // Unless it is inside them, where there is no shot to stand for. Open
+      // the range toward the middle: a hug taken to the wall ends with neither
+      // of them able to fire at all.
+      if (!planted) targetX = myCx + (myCx < FIELD_W / 2 ? standoff : -standoff);
     }
 
     let left = false;
     let right = false;
     if (!planted) {
-      const dx = targetX - myCx;
+      // Keeping the standoff can want ground that isn't there. Backed onto the
+      // wall it stops asking, turns round and trades instead of shoving at it.
+      const dx = clamp(targetX, 24 + PLAYER_W / 2, FIELD_W - 24 - PLAYER_W / 2) - myCx;
       if (dx > 10) right = true;
       else if (dx < -10) left = true;
     }

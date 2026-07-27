@@ -219,11 +219,42 @@ function makeBattery(aimX: number): Battery {
  * the answering salvo land. Three is one interceptor plus the change to chain
  * off it.
  */
-const BOT_RESERVE = 3;
+const BOT_RESERVE = 2;
 /** Ticks of slack it wants between meeting a warhead and that warhead landing. */
 const BOT_INTERCEPT_MARGIN = 14;
 /** A threat this close to a point it has already fired at counts as answered. */
 const BOT_COVERED_R = BLAST_R_INTERCEPT * 0.8;
+/**
+ * Its reflex, in ticks between decisions — and the thing that makes it losable.
+ * A battery that reads the field every tick answers every warhead ever fired at
+ * it, because an interceptor is a third the price and three times the speed;
+ * two of those never take a city off each other. At this rate it can only start
+ * one shell every third of a second, so warheads arriving together outrun it.
+ * That is the shape of the attack a player has to find.
+ */
+const BOT_REACT_TICKS = 26;
+/**
+ * Seats are pushed apart on both clocks below. Two batteries reacting on the
+ * same ticks and opening fire in the same instants is a metronome, not a duel:
+ * every salvo meets a fully-stocked magazine and nothing ever gets through.
+ */
+const BOT_SEAT_PHASE = 9;
+/** It won't commit to a warhead further out than this. Seconds of its flight left. */
+const BOT_ENGAGE_SECONDS = 1.35;
+/**
+ * Attacks come in bursts on this cycle rather than one shell at a time. One
+ * blast kills every missile it touches, so warheads dribbled at a single point
+ * cost the defence one shell for three of yours; the salvo has to be spread
+ * across the row *and* land together, or it is just a queue of free targets.
+ *
+ * Landing together is what the window is for. The far end of a row is nearly
+ * two and a half seconds further out than the near end, so the burst opens on
+ * the far cities and walks inward, each warhead launched late enough by exactly
+ * the flight time it saves.
+ */
+const BOT_SALVO_PERIOD = 400;
+/** Ticks either side of a warhead's ideal launch moment that will still do. */
+const BOT_SALVO_SLOT = 5;
 
 /* ---- the game ------------------------------------------------------------ */
 
@@ -461,11 +492,13 @@ export const missiles: RealtimeGameDef<MissilesWorld, MissilesInput> = {
    * Launches are edge-triggered, and a launch sets a cooldown; pressing only
    * while the silo is ready is therefore also how the button gets released.
    */
-  bot(world, seat) {
+  bot(world, seat, tick) {
     const foe: Seat = seat === 0 ? 1 : 0;
     const b = world.batteries[seat];
     const hold: MissilesInput = { aimX: b.aimX, aimY: b.aimY, attack: false, intercept: false };
     if (world.over || b.cooldown > 0 || b.ammo < INTERCEPT_COST) return hold;
+    const clock = tick + seat * BOT_SEAT_PHASE;
+    if (clock % BOT_REACT_TICKS !== 0) return hold;
 
     const sx = SILO_X[seat];
     const mine = world.cities[seat];
@@ -479,7 +512,8 @@ export const missiles: RealtimeGameDef<MissilesWorld, MissilesInput> = {
 
       const speed = Math.sqrt(m.vx * m.vx + m.vy * m.vy) || 1;
       const lands = Math.sqrt((m.tx - m.x) ** 2 + (m.ty - m.y) ** 2) / speed;
-      if (lands >= soonest) continue;
+      // Still a long way out: leave it, and leave the magazine alone with it.
+      if (lands > BOT_ENGAGE_SECONDS || lands >= soonest) continue;
       // A warhead falling on ground nobody lives on can be left alone.
       if (!mine.some((c) => c.alive && blastHitsCity(m.tx, m.ty, BLAST_R_ATTACK, c.x))) continue;
 
@@ -518,8 +552,12 @@ export const missiles: RealtimeGameDef<MissilesWorld, MissilesInput> = {
 
     const theirs = world.cities[foe];
     const groundY = GROUND_Y - CITY_H / 2;
-    let aimX = -1;
-    for (let i = 0; i < theirs.length && aimX < 0; i++) {
+
+    // Aim points worth a warhead: every pair of neighbours one blast covers,
+    // then whatever is left standing alone. A pair is two cities for the price
+    // of one and always goes first.
+    const aims: number[] = [];
+    for (let i = 0; i < theirs.length; i++) {
       if (!theirs[i].alive) continue;
       for (let j = i + 1; j < theirs.length; j++) {
         if (!theirs[j].alive) continue;
@@ -528,16 +566,38 @@ export const missiles: RealtimeGameDef<MissilesWorld, MissilesInput> = {
           blastHitsCity(mid, groundY, BLAST_R_ATTACK, theirs[i].x) &&
           blastHitsCity(mid, groundY, BLAST_R_ATTACK, theirs[j].x)
         ) {
-          aimX = mid;
-          break;
+          aims.push(mid);
         }
       }
     }
-    // No pair left within one blast: a lone survivor is worth the same warhead.
-    if (aimX < 0) aimX = theirs.find((c) => c.alive)?.x ?? -1;
-    if (aimX < 0) return hold;
+    const paired = aims.length;
+    for (const c of theirs) {
+      if (!c.alive) continue;
+      if (!aims.some((a) => Math.abs(a - c.x) < CITY_W)) aims.push(c.x);
+    }
+    if (aims.length === 0) return hold;
 
-    return { aimX, aimY: groundY, attack: true, intercept: false };
+    // Whose moment is it? Each aim point wants launching `slowest - its own
+    // flight` into the window, so everything arrives at once.
+    const flight = aims.map(
+      (a) => Math.sqrt((a - sx) ** 2 + (groundY - SILO_Y) ** 2) / ATTACK_SPEED
+    );
+    const slowest = Math.max(...flight);
+    const phase = (clock + seat * (BOT_SALVO_PERIOD / 2)) % BOT_SALVO_PERIOD;
+    let pick = -1;
+    let nearest = Infinity;
+    for (let i = 0; i < aims.length; i++) {
+      // Pairs are worth twice a single, so a single never displaces one whose
+      // moment this also is.
+      const gap = Math.abs(phase - Math.round((slowest - flight[i]) * 60)) + (i < paired ? 0 : 1);
+      if (gap < nearest) {
+        nearest = gap;
+        pick = i;
+      }
+    }
+    if (nearest > BOT_SALVO_SLOT) return hold;
+
+    return { aimX: aims[pick], aimY: groundY, attack: true, intercept: false };
   },
 
   result(world): GameResult {

@@ -559,14 +559,32 @@ const BOT_AIM_TOL = 0.05;
 const BOT_LEAD = 0.55;
 /** A shell further off than this is not reacted to — it sees them late. */
 const BOT_THREAT_RANGE = 200;
-/** How far ahead the hull looks for something to grind against. */
-const BOT_PROBE = 46;
+/** Deflections tried when the course is fouled, nearest to the course first. */
+const BOT_SWINGS = [0, 0.55, 1.15, 1.8, 2.5] as const;
+/** Run lengths the course is scored over. Longest first — that's the score. */
+const BOT_RUNS = [190, 120, 60] as const;
 
-/** Would a hull sitting here be inside a block or a wall? */
-function botFouls(world: TanksWorld, x: number, y: number): boolean {
-  for (const s of WALLS) if (boxHits(x, y, s)) return true;
-  for (const s of world.obstacles) if (boxHits(x, y, s)) return true;
-  return false;
+/**
+ * How far a hull could run on this heading before something is in the way.
+ *
+ * Scored rather than probed: a probe that only answers "blocked" leaves a hull
+ * jittering in front of a block, picking a way round and immediately changing
+ * its mind, because nothing in a per-tick bot remembers the last answer.
+ */
+function botClearRun(world: TanksWorld, x: number, y: number, a: number): number {
+  const dx = Math.cos(a);
+  const dy = Math.sin(a);
+  for (const run of BOT_RUNS) {
+    const ex = x + dx * run;
+    const ey = y + dy * run;
+    if (
+      !botSegmentBlocked(x, y, ex, ey, WALLS, TANK_R) &&
+      !botSegmentBlocked(x, y, ex, ey, world.obstacles, TANK_R)
+    ) {
+      return run;
+    }
+  }
+  return 0;
 }
 
 /**
@@ -849,28 +867,32 @@ export const tanks: RealtimeGameDef<TanksWorld, TanksInput> = {
    * round the far side of one all day. It also sees shells late and answers
    * them by sliding off the line, which a shot from close in gets inside of.
    */
-  bot(world, seat) {
+  bot(world, seat, tick) {
     const idle: TanksInput = { turn: 0, drive: 0, aim: null, fire: false };
     const me = world.tanks[seat];
     if (world.over || me.lives <= 0 || me.respawn > 0) return idle;
 
-    // The nearest hull still in it. A free-for-all has no "opponent".
+    // Whichever hull is worth shooting, which past two seats is not simply the
+    // nearest: hulls left is worth ground. A free-for-all where everyone
+    // fights their neighbour is one the crew nobody reached wins by sitting
+    // still, so the one still on full hulls pulls guns toward it.
     let mark = -1;
-    let nearest = Infinity;
+    let best = Infinity;
+    let dist = 0;
     for (let j = 0; j < world.tanks.length; j++) {
       if (j === seat) continue;
       const other = world.tanks[j];
       if (other.lives <= 0 || other.respawn > 0) continue;
-      const d = (other.x - me.x) ** 2 + (other.y - me.y) ** 2;
-      if (d < nearest) {
-        nearest = d;
-        mark = j;
-      }
+      const d = Math.sqrt((other.x - me.x) ** 2 + (other.y - me.y) ** 2);
+      const score = d - other.lives * 120;
+      if (score >= best) continue;
+      best = score;
+      dist = d;
+      mark = j;
     }
     if (mark < 0) return idle;
 
     const them = world.tanks[mark];
-    const dist = Math.sqrt(nearest);
     const bearing = Math.atan2(them.y - me.y, them.x - me.x);
 
     // Lead part of the mark's travel over the shell's flight. Part, not all:
@@ -896,16 +918,43 @@ export const tanks: RealtimeGameDef<TanksWorld, TanksInput> = {
       !botSegmentBlocked(muzzleX, muzzleY, endX, endY, WALLS, SHELL_R) &&
       !botSegmentBlocked(muzzleX, muzzleY, endX, endY, world.obstacles, SHELL_R);
 
-    // Each seat circles its own way, or identical hulls in a symmetric arena
-    // drive in lockstep and every match is a draw.
-    const orbit = seat % 2 === 0 ? 1 : -1;
+    // Identical hulls in a symmetric arena drive in lockstep, trade shots on
+    // the same tick and draw every match. So the circling hand and the range
+    // it holds change on a beat, offset by seat — off the tick rather than off
+    // the seat alone, or the seat dealt the better numbers would simply win.
+    const beat = Math.floor(tick / 200) + seat;
+    const orbit = beat % 2 === 0 ? 1 : -1;
+    const far = BOT_FAR + (beat % 3) * 45;
 
     // Where we want to *travel*. The turret is steered separately, so backing
-    // off never means looking away.
-    let course = dist > BOT_FAR ? bearing : dist < BOT_NEAR ? bearing + Math.PI : bearing + orbit * (Math.PI / 2);
+    // off never means looking away. Cover it cannot shoot past is cover it
+    // walks round: no line means close the range, whatever the range is.
+    const seen =
+      !botSegmentBlocked(me.x, me.y, them.x, them.y, WALLS, SHELL_R) &&
+      !botSegmentBlocked(me.x, me.y, them.x, them.y, world.obstacles, SHELL_R);
+    // A loaded gun and a line to use it on is worth more than any manoeuvre:
+    // it plants and lays the turret rather than circling out of its own shot.
+    // Everything else — the orbit, the back-off — happens while reloading.
+    // It will not plant in front of a loaded gun at knife range, though: two
+    // crews that both stop and fire inside a hull's length trade every time,
+    // and a trade scores nobody.
+    const knife = dist < 150 && them.reload === 0;
+    const laying = seen && me.reload === 0 && them.invuln === 0 && !knife;
+    // Closing is done on a curve, not a charge: two hulls that drive straight
+    // at each other arrive nose to nose and trade both lives on one tick. The
+    // arc is a different width for each seat, so a mirrored pair no longer
+    // mirrors — an opposite *hand* would, which is why the width carries it.
+    const arc = orbit * (0.3 + (beat % 3) * 0.15);
+    let course = bearing + arc;
+    if (seen && !laying) {
+      if (dist < BOT_NEAR) course = bearing + Math.PI + arc;
+      else if (dist <= far) course = bearing + orbit * (Math.PI / 2);
+    }
 
     // Anything that can kill us: a rival's shell, or our own once it has
-    // bounced. Slide off its line rather than trying to out-run it.
+    // bounced. Slide off its line rather than trying to out-run it. A shell
+    // coming in outranks the shot we were lining up.
+    let threatened = false;
     for (const s of world.shells) {
       if (s.owner === seat && s.bounces === 0) continue;
       const sp = Math.sqrt(s.vx * s.vx + s.vy * s.vy);
@@ -921,28 +970,39 @@ export const tanks: RealtimeGameDef<TanksWorld, TanksInput> = {
       if (Math.abs(off) > HIT_R + 16) continue;
       const side = off >= 0 ? 1 : -1;
       course = Math.atan2(ux * side, -uy * side);
+      threatened = true;
       break;
     }
 
-    // Look a hull ahead along that course; a block there means grinding, so
-    // step the course round until something is open.
-    if (botFouls(world, me.x + Math.cos(course) * BOT_PROBE, me.y + Math.sin(course) * BOT_PROBE)) {
-      for (const swing of [0.9, -0.9, 1.9, -1.9, Math.PI]) {
-        const a = course + swing * orbit;
-        if (botFouls(world, me.x + Math.cos(a) * BOT_PROBE, me.y + Math.sin(a) * BOT_PROBE)) continue;
-        course = a;
-        break;
+    if (laying && !threatened) return { turn: 0, drive: 0, aim, fire };
+
+    // Then take the heading nearest that course with ground actually in front
+    // of it. Deflecting costs, so it only bends as far as the block makes it.
+    let bestCourse = course;
+    let bestScore = -Infinity;
+    for (const swing of BOT_SWINGS) {
+      for (const sign of swing === 0 ? [1] : [orbit, -orbit]) {
+        const a = course + swing * sign;
+        const score = botClearRun(world, me.x, me.y, a) - swing * 30;
+        if (score <= bestScore) continue;
+        bestScore = score;
+        bestCourse = a;
       }
     }
+    course = bestCourse;
 
     // Reverse rather than turn the whole hull round: the tracks are quicker
-    // backwards than the hull is through 180°.
+    // backwards than the hull is through 180°. At exactly a right angle the
+    // two are equally good, so the threshold leans toward whichever way the
+    // tracks are already turning — the hull's own speed is the only memory a
+    // per-tick bot has, and without it the choice chatters and it goes nowhere.
     let delta = wrap(course - me.hull);
     let drive = 1;
-    if (delta > Math.PI / 2) {
+    const limit = me.speed < -8 ? Math.PI / 2 - 0.45 : Math.PI / 2 + 0.45;
+    if (delta > limit) {
       delta -= Math.PI;
       drive = -1;
-    } else if (delta < -Math.PI / 2) {
+    } else if (delta < -limit) {
       delta += Math.PI;
       drive = -1;
     }

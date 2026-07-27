@@ -445,10 +445,11 @@ export function countdownTicks(world: RacingWorld): number {
 
 /**
  * Ticks between reads of the road. In between, the bot steers off where the car
- * *was*, so it turns in late and drifts the exit wide. This is the whole reason
- * it is raceable: a driver that re-solves the line sixty times a second holds a
- * metronomic optimum, and an opponent that never makes a mistake is not an
- * opponent. The pong returner carries the same flaw for the same reason.
+ * *was*, which is what stops the wheel being unnaturally still: the line drifts
+ * a few pixels either way instead of tracing the same arc every lap. Unlike the
+ * pong returner it is not what makes this beatable — measured against the same
+ * driver with a perfectly fresh picture it is worth five ticks over two laps.
+ * The pace it gives away in the corners is the real handicap.
  */
 const BOT_REACT = 5;
 /** Look-ahead along the centreline: points at a standstill, plus per px/s. */
@@ -465,6 +466,8 @@ const BOT_APEX = 22;
 /** Lateral wander, px. Nothing about the line should repeat exactly. */
 const BOT_WANDER = 8;
 const BOT_STEER_GAIN = 2.3;
+/** Below this the car is manoeuvring, not driving, and the rules change. */
+const BOT_CRAWL = 40;
 /** Range at which it notices a car it is about to run into the back of. */
 const BOT_TRAFFIC = 62;
 
@@ -570,13 +573,14 @@ export const racing: RealtimeGameDef<RacingWorld, RacingInput> = {
   /**
    * A driver, not a lap-time solver.
    *
-   * It reads the road a few points ahead, asks for a speed the bend can take,
-   * and leans on the apex — the shape of a competent lap. What keeps it human
-   * is that its picture of the car is up to `BOT_REACT` ticks stale, so it turns
-   * in fractionally late and lets the exit run wide; and that it lifts on the
-   * way out while the wheel is still crossed up, the way someone who is not
-   * quite sure of the corner does. A good human beats it by carrying more speed
-   * out of the two fast sweeps.
+   * It reads the road a few points ahead, asks for a speed the bend ahead can
+   * take, and leans on the apex — the shape of a competent lap, and it never
+   * puts a wheel on the grass. What it does not do is drive the quick one. It
+   * lifts a corner earlier than it has to, and it lifts again on the way out
+   * while the wheel is still crossed up, the way someone not quite sure of the
+   * corner does. That costs it about a tenth: two laps take it 27.8s against
+   * 25.2s for the same line driven properly, and closing that gap by braking
+   * later through the two fast sweeps is exactly how a human beats it.
    */
   bot(world, seat, tick) {
     const car = world.cars[seat];
@@ -640,10 +644,16 @@ export const racing: RealtimeGameDef<RacingWorld, RacingInput> = {
     const delta = wrapAngle(Math.atan2(aimY - car.y, aimX - car.x) - car.heading);
     const steer = clamp(delta * BOT_STEER_GAIN, -1, 1);
 
-    // Facing the wrong way with nothing on the clock: back out. Reversing
-    // flips the steering sense, so the input flips with it.
-    if (speed < 18 && Math.abs(delta) > 1.5) {
-      return { throttle: -1, steer: -steer, brake: false };
+    // Stopped and pointing the wrong way — spun by a shunt, or nose-in on the
+    // grass. Back up and drag it forward again on a beat, which is a three
+    // point turn: reversing flips the steering sense, so with the input flipped
+    // too both halves swing the nose the same way. The beat is the point.
+    // Deciding afresh every tick left it rocking on the spot for two minutes,
+    // never carrying enough speed for the steering to bite.
+    if (speed < BOT_CRAWL && Math.abs(delta) > 1.2) {
+      return (tick + seat * 37) % 96 < 48
+        ? { throttle: -1, steer: -steer, brake: false }
+        : { throttle: 1, steer, brake: false };
     }
 
     let throttle = 1;
@@ -654,9 +664,10 @@ export const racing: RealtimeGameDef<RacingWorld, RacingInput> = {
       brake = speed > target * 1.45 && Math.abs(delta) > 0.7;
     } else if (speed > target) {
       throttle = 0.25;
-    } else if (Math.abs(steer) > 0.6) {
+    } else if (Math.abs(steer) > 0.6 && speed > BOT_CRAWL) {
       // Feeding the power back in with the wheel still crossed up: this is the
-      // untidy exit, and it is deliberate.
+      // untidy exit, and it is deliberate. It is off at walking pace, where
+      // lifting only means never getting going again.
       throttle = 0.6;
     }
     return { throttle, steer, brake };

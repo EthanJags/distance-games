@@ -89,9 +89,10 @@ const WINDOWS: readonly number[][] = (() => {
 const COLUMN_VALUE = [1, 2, 3, 5, 3, 2, 1] as const;
 
 /**
- * Plies searched. Five is deliberate: enough to see a trap being built two
- * moves out, not enough to see one built three, which is where a decent human
- * beats it.
+ * Plies searched. Four is deliberate: enough to see a trap two moves out, not
+ * enough to see one built three, which is where a decent player beats it — a
+ * deeper search of this same evaluation takes the majority of games off it.
+ * It also keeps a move to ~2ms, well inside a frame.
  */
 const BOT_DEPTH = 4;
 /** Above any heuristic total, so a forced win always outranks a pretty board. */

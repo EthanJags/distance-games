@@ -340,9 +340,22 @@ function serve(world: VolleyWorld): VolleyWorld {
  * beatable: a high lob hangs longer than this and it commits late to it.
  * Tracking the true landing point made two of these rally until the clock.
  */
-const BOT_READ_SECONDS = 0.42;
-/** It stands this far off the ball, so the dome's normal sends the shot across. */
-const BOT_HIT_OFFSET = 26;
+const BOT_READ_SECONDS = 0.36;
+/**
+ * Ticks between glances. In between it plays the ball forward from where it
+ * last saw it, which costs nothing while the ball is in free flight and is
+ * exactly wrong for a fifth of a second after the other slime strikes it —
+ * so it starts every return running the way the ball *was* going.
+ */
+const BOT_REACT_TICKS = 14;
+/**
+ * How far off the ball it stands. The normal runs from the slime's centre
+ * through the ball, so this is the whole of its aim, and the reach is 71: near
+ * the crown the shot goes up and comes back as another lob, and out on the
+ * shoulder it goes flat and fast. Flat is what ends a rally, and it is also
+ * what it misses when the read was wrong by a slime's width.
+ */
+const BOT_HIT_OFFSET = 42;
 /** Slop before it bothers to move. Without it the slime jitters on the spot. */
 const BOT_DEADZONE = 9;
 /** Horizontal window a ball has to be inside before the bot leaves the floor. */
@@ -471,17 +484,28 @@ export const volley: RealtimeGameDef<VolleyWorld, VolleyInput> = {
    * `BOT_READ_SECONDS`, and it models neither the walls nor the net. A lob, and
    * anything played off the side wall, arrives somewhere it wasn't looking.
    */
-  bot(world, seat) {
+  bot(world, seat, tick) {
     const me = world.slimes[seat];
-    const ball = world.ball;
-    const ours = seat === 0 ? ball.x < FIELD_W / 2 : ball.x >= FIELD_W / 2;
+    const live = world.ball;
+    const ours = seat === 0 ? live.x < FIELD_W / 2 : live.x >= FIELD_W / 2;
 
-    // Where the ball comes down to a height the slime can reach, taking the
-    // descending root. A ball that never gets that low reads as "where it is".
+    // What it saw when it last looked, run back along the parabola. Between
+    // glances it is playing a ball that has since been hit.
+    const lag = (tick % BOT_REACT_TICKS) / 60;
+    const seenVy = live.vy - BALL_GRAVITY * lag;
+    const ball: VolleyBall = {
+      x: live.x - live.vx * lag,
+      y: live.y - seenVy * lag - 0.5 * BALL_GRAVITY * lag * lag,
+      vx: live.vx,
+      vy: seenVy,
+    };
+
+    // Where that ball comes down to a height the slime can reach, taking the
+    // descending root. One that never gets that low reads as "where it is".
     const contactY = FLOOR_Y - SLIME_R;
     const disc = ball.vy * ball.vy + 2 * BALL_GRAVITY * (contactY - ball.y);
     const fall = disc > 0 ? (-ball.vy + Math.sqrt(disc)) / BALL_GRAVITY : 0;
-    const read = clamp(fall, 0, BOT_READ_SECONDS);
+    const read = clamp(fall, lag, lag + BOT_READ_SECONDS);
     const meet = ball.x + ball.vx * read;
 
     // Off the ball on the near side, so the shot leaves toward the other court.

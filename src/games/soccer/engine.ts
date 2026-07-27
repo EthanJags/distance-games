@@ -556,6 +556,13 @@ const BOT_REACT = 6;
 const BOT_SWING = 95;
 /** Bulge on that swing, so the approach arcs around the ball, not through it. */
 const BOT_ARC = 70;
+/** Extra bulge earned by closeness, so a car on the ball peels off hard. */
+const BOT_PEEL = 170;
+/** Reach at which a contact is imminent enough to be worth refusing. */
+const BOT_TOUCH = 46;
+/** Seconds of travel it looks ahead for a wall, and the room it wants left. */
+const BOT_WALL_LOOK = 0.28;
+const BOT_CLEARANCE = CAR_R + 22;
 /** Behind-the-ball test, px along the shooting line. */
 const BOT_BEHIND = 22;
 /** Inside this of its own line, a ball has no reachable far side; see `bot`. */
@@ -567,20 +574,14 @@ const BOT_CLEAR_X = 0.37;
 const BOT_CLEAR_Y = 0.93;
 /** How far off its own line it holds station when defending. */
 const BOT_GUARD = 165;
-/**
- * A ball this close to its own line cannot be cleared: a car is wider than the
- * gap left in front of it, so every contact available is a contact from the
- * goal side, and the only place the ball can go is in. Inside this the bot
- * stands off by the post instead of helping it over the line.
- */
-const BOT_TABOO = 58;
 /** Ball this deep in its own half with the bot the wrong side of it: go home. */
 const BOT_RETREAT = 300;
 /** Meter it will not spend, so there is always something left for a duel. */
 const BOT_BOOST_KEEP = 22;
-/** Cone and range inside which spending boost is a shot rather than a waste. */
+/** Cone, range and lateral slop inside which boost is a shot, not a waste. */
 const BOT_SHOT_CONE = 0.3;
 const BOT_SHOT_RANGE = 280;
+const BOT_ON_LINE = 34;
 /** How much cheaper the opponent's route to the ball must be before it gives up on it. */
 const BOT_CONCEDE = 30;
 
@@ -669,8 +670,10 @@ export const soccer: RealtimeGameDef<SoccerWorld, SoccerInput> = {
    * the mouth open.
    *
    * Its flaw is timing: it sees the ball up to `BOT_REACT` ticks late, so a
-   * ball moving quickly is one it arrives behind. Beat it by hitting the ball
-   * hard and across it, and by baiting it into a swing it can't reverse.
+   * moving ball is one it arrives behind. That is worth a lot — the same
+   * controller handed a fresh picture every tick beats this one 14-8 over 24
+   * matches — and it is the handle a human has on it. Hit the ball hard and
+   * across it, and bait it into a swing it cannot reverse.
    */
   bot(world, seat, tick) {
     const me = world.cars[seat];
@@ -711,17 +714,23 @@ export const soccer: RealtimeGameDef<SoccerWorld, SoccerInput> = {
     const mx = me.x - px;
     const my = me.y - py;
     const reach = Math.sqrt(mx * mx + my * my);
-    const behind = mx * ux + my * uy < -BOT_BEHIND;
+    const along = mx * ux + my * uy;
+    const offLine = Math.abs(mx * -uy + my * ux);
+    // Behind the ball is not enough to hit it well: a car off to one side pokes
+    // the ball across the face of the goal instead of into it. So the far side
+    // is a cone rather than a half-plane, and it narrows as the ball gets close
+    // — far out anything will do, but the last car's length has to be straight.
+    const behind = along < -BOT_BEHIND && offLine < BOT_ON_LINE + reach * 0.35;
 
     // Who wins the ball, counting the detour a car on the wrong side must make.
     // The opponent's line runs at the other mouth, so it gets its own test.
     const fx = px - foe.x;
     const fy = py - foe.y;
     const flen = Math.sqrt(fx * fx + fy * fy);
-    const vx = ownX - px;
-    const vy = CY - py;
-    const vlen = Math.sqrt(vx * vx + vy * vy) || 1;
-    const foeBehind = (-fx * vx - fy * vy) / vlen < -BOT_BEHIND;
+    const hx = ownX - px;
+    const hy = CY - py;
+    const hlen = Math.sqrt(hx * hx + hy * hy) || 1;
+    const foeBehind = (-fx * hx - fy * hy) / hlen < -BOT_BEHIND;
     const cost = reach + (behind ? 0 : BOT_SWING * 2);
     const foeCost = flen + (foeBehind ? 0 : BOT_SWING * 2);
 
@@ -730,20 +739,13 @@ export const soccer: RealtimeGameDef<SoccerWorld, SoccerInput> = {
     // already deep counts as giving it up — the swing round would take it past
     // its own mouth, which is precisely when a miss costs a goal.
     const homeward = seat === 0 ? px < CX : px > CX;
-    const standOff = depth < BOT_TABOO && Math.abs(py - CY) < GOAL_HALF + 20;
     const defend =
-      !standOff && homeward && (foeCost < cost - BOT_CONCEDE || (depth < BOT_RETREAT && !behind));
+      homeward && (foeCost < cost - BOT_CONCEDE || (depth < BOT_RETREAT && !behind));
 
     let aimX: number;
     let aimY: number;
     let throttle = 1;
-    if (standOff) {
-      // Beside the post the ball is nearest, facing up the pitch: out of the
-      // way, but first to it the moment it comes back out.
-      aimX = ownX + (seat === 0 ? 90 : -90);
-      aimY = py < CY ? CY - GOAL_HALF - 45 : CY + GOAL_HALF + 45;
-      throttle = 0.7;
-    } else if (defend) {
+    if (defend) {
       // On the line from the goal to the ball, but never past the ball — being
       // goal-side is the whole point, and a contact from there is a clearance.
       const gx = px - ownX;
@@ -771,14 +773,45 @@ export const soccer: RealtimeGameDef<SoccerWorld, SoccerInput> = {
       // sideways, because anything else is a shove toward its own goal. Every
       // own goal it scored came from swinging round through the ball.
       const side = mx * -uy + my * ux < 0 ? -1 : 1;
-      const arc = BOT_ARC + clamp(BOT_PEEL - reach, 0, BOT_PEEL);
+      const arc = BOT_ARC + clamp(BOT_PEEL - reach, 0, BOT_PEEL) * clamp((along + 10) / 40, 0, 1);
       aimX = clamp(px - ux * BOT_SWING - uy * side * arc, GOAL_LINE_L + 30, GOAL_LINE_R - 30);
       aimY = clamp(py - uy * BOT_SWING + ux * side * arc, 30, FIELD_H - 30);
     }
 
-    const delta = wrapAngle(Math.atan2(aimY - me.y, aimX - me.x) - me.heading);
+    const gapX = aimX - me.x;
+    const gapY = aimY - me.y;
+    const delta = wrapAngle(Math.atan2(gapY, gapX) - me.heading);
     const steer = clamp(delta * 2.4, -1, 1);
     const speed = Math.sqrt(me.vx * me.vx + me.vy * me.vy);
+
+    // A car cannot turn tighter than its own radius, and flat out that radius is
+    // about sixty pixels — wider than the swing it is trying to make round a
+    // loose ball. Left alone it orbits at full lock forever, which is exactly
+    // what it used to do. The way out is the one a real driver uses: scrub
+    // speed until the corner fits.
+    if (Math.abs(delta) > 0.8 && gapX * gapX + gapY * gapY < speed * speed * 0.2) {
+      throttle = -0.6;
+    }
+
+    // The conscience, and the one rule that overrides every plan above: a ball
+    // leaves along the line from car to ball, so a contact about to happen down
+    // its own end with that line pointing homeward gets refused, and the car
+    // goes the other way — whichever of forward and back that happens to be.
+    // It is gated on actually closing: refusing on position alone left it
+    // parked a car's length from a dead ball for the rest of the match.
+    const face = seat === 0 ? 1 : -1;
+    const toBallX = px - me.x;
+    const toBallY = py - me.y;
+    if (
+      homeward &&
+      reach > 0 &&
+      reach < BOT_TOUCH &&
+      (toBallX / reach) * face < -0.3 &&
+      (me.vx * toBallX + me.vy * toBallY) / reach > 25
+    ) {
+      const onNose = Math.cos(me.heading) * toBallX + Math.sin(me.heading) * toBallY > 0;
+      return { throttle: onNose ? -1 : 1, steer: onNose ? -steer : steer, boost: false };
+    }
 
     // Slow means either turning round or leaning on the boards, and from in
     // here there is no telling which. Backing off fixes both. Against a wall it
@@ -791,7 +824,32 @@ export const soccer: RealtimeGameDef<SoccerWorld, SoccerInput> = {
       return { throttle: -1, steer: -steer, boost: false };
     }
 
-    const shot = behind && Math.abs(delta) < BOT_SHOT_CONE && reach < BOT_SHOT_RANGE;
+    // Lift before the boards, but only when actually driving at them and only
+    // with the ball somewhere else: a car buried in a wall is a car that is not
+    // defending, and the corner it pinned itself in chasing a loose ball is
+    // where a match gets thrown away. Near the ball this is off — down there the
+    // wall is what the ball is against, and the contact is the whole point.
+    const ax = me.x + me.vx * BOT_WALL_LOOK;
+    const ay = me.y + me.vy * BOT_WALL_LOOK;
+    if (
+      reach > 130 &&
+      speed > 180 &&
+      ((me.vx < 0 && ax < GOAL_LINE_L + BOT_CLEARANCE) ||
+        (me.vx > 0 && ax > GOAL_LINE_R - BOT_CLEARANCE) ||
+        (me.vy < 0 && ay < BOT_CLEARANCE) ||
+        (me.vy > 0 && ay > FIELD_H - BOT_CLEARANCE))
+    ) {
+      return { throttle: 0, steer, boost: false };
+    }
+
+    // Boost is the contested resource, so it is spent on a shot that is already
+    // on — behind the ball, pointed at it, and square on the line, because a
+    // car merely on the right side of the ball smashes it off the boards and
+    // those come back across your own mouth — or on getting home when the ball
+    // is running at an empty goal. Never to trundle up the pitch, and never
+    // down to nothing.
+    const shot =
+      behind && Math.abs(delta) < BOT_SHOT_CONE && reach < BOT_SHOT_RANGE && offLine < BOT_ON_LINE;
     const scramble = defend && reach > 220 && me.boost > BOT_BOOST_KEEP * 2;
     return { throttle, steer, boost: me.boost > BOT_BOOST_KEEP && (shot || scramble) };
   },
