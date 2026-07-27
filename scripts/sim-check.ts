@@ -77,12 +77,14 @@ function run<W, I>(
   seed: number,
   ticks: number,
   controller: (world: W, seat: Seat, tick: number) => I,
-  stopWhenOver = true
+  stopWhenOver = true,
+  players = 2
 ): { world: W; ticks: number } {
-  let world = game.createWorld(seed, 2);
+  let world = game.createWorld(seed, players);
   for (let t = 0; t < ticks; t++) {
     if (stopWhenOver && game.result(world).over) return { world, ticks: t };
-    const inputs: [I, I] = [controller(world, 0, t), controller(world, 1, t)];
+    const inputs: I[] = [];
+    for (let seat = 0; seat < players; seat++) inputs.push(controller(world, seat, t));
     world = game.step(world, inputs, game.dt);
   }
   return { world, ticks };
@@ -96,17 +98,18 @@ function checkDeterminism<W, I>(
   name: string,
   game: RealtimeGameDef<W, I>,
   controller: (world: W, seat: Seat, tick: number) => I,
-  ticks: number
+  ticks: number,
+  players = 2
 ) {
-  const a = run(game, 12345, ticks, controller, false);
-  const b = run(game, 12345, ticks, controller, false);
+  const a = run(game, 12345, ticks, controller, false, players);
+  const b = run(game, 12345, ticks, controller, false, players);
   check(
     `${name}: identical seed and inputs produce identical worlds`,
     JSON.stringify(a.world) === JSON.stringify(b.world)
   );
 
   // A different seed should diverge, or the seed isn't doing anything.
-  const c = run(game, 999, ticks, controller, false);
+  const c = run(game, 999, ticks, controller, false, players);
   check(
     `${name}: a different seed produces a different world`,
     JSON.stringify(a.world) !== JSON.stringify(c.world)
@@ -117,15 +120,19 @@ function checkDeterminism<W, I>(
 function checkPurity<W, I>(
   name: string,
   game: RealtimeGameDef<W, I>,
-  controller: (world: W, seat: Seat, tick: number) => I
+  controller: (world: W, seat: Seat, tick: number) => I,
+  players = 2
 ) {
-  let world = game.createWorld(4242, 2);
+  let world = game.createWorld(4242, players);
+  const inputs = (t: number) => {
+    const out: I[] = [];
+    for (let seat = 0; seat < players; seat++) out.push(controller(world, seat, t));
+    return out;
+  };
   // Advance a little so the world isn't in its trivial initial state.
-  for (let t = 0; t < 120; t++) {
-    world = game.step(world, [controller(world, 0, t), controller(world, 1, t)], game.dt);
-  }
+  for (let t = 0; t < 120; t++) world = game.step(world, inputs(t), game.dt);
   const before = JSON.stringify(world);
-  game.step(world, [controller(world, 0, 0), controller(world, 1, 0)], game.dt);
+  game.step(world, inputs(0), game.dt);
   check(`${name}: step does not mutate the world it was given`, JSON.stringify(world) === before);
 }
 
@@ -268,23 +275,26 @@ function missilesDuel(world: MissilesWorld, seat: Seat): MissilesInput {
  */
 function snakeSeeker(world: SnakeWorld, seat: Seat): SnakeInput {
   const me = world.snakes[seat];
-  const them = world.snakes[seat === 0 ? 1 : 0];
   if (!me.alive || world.intermission > 0) return { dir: null, round: world.round };
 
   const head = me.body[0];
   const cell = (x: number, y: number) => y * COLS + x;
 
-  // Bodies, minus any tail that is about to move on.
+  // Bodies, minus any tail that is about to move on. A wreck never moves on.
   const bodies = new Set<number>();
   for (const s of world.snakes) {
-    const upto = s.grow > 0 ? s.body.length : s.body.length - 1;
+    const upto = !s.alive || s.grow > 0 ? s.body.length : s.body.length - 1;
     for (let i = 0; i < upto; i++) bodies.add(cell(s.body[i].x, s.body[i].y));
   }
+  // Every cell another live head could take this step.
   const contested = new Set<number>();
-  for (const d of [0, 1, 2, 3] as Dir[]) {
-    if (d === (them.dir + 2) % 4) continue;
-    contested.add(cell(them.body[0].x + DIRS[d].x, them.body[0].y + DIRS[d].y));
-  }
+  world.snakes.forEach((other, i) => {
+    if (i === seat || !other.alive) return;
+    for (const d of [0, 1, 2, 3] as Dir[]) {
+      if (d === (other.dir + 2) % 4) continue;
+      contested.add(cell(other.body[0].x + DIRS[d].x, other.body[0].y + DIRS[d].y));
+    }
+  });
 
   const open = (d: Dir, avoidHead: boolean): boolean => {
     const nx = head.x + DIRS[d].x;
@@ -294,16 +304,22 @@ function snakeSeeker(world: SnakeWorld, seat: Seat): SnakeInput {
     return !(avoidHead && contested.has(cell(nx, ny)));
   };
 
-  // Chase the pellet you would reach first; a race you lose is a wasted trip.
+  // Chase the pellet you would reach before anyone else; a race you lose is a
+  // wasted trip.
   let target = head;
   let best = Infinity;
-  for (const p of world.pellets) {
-    const mine = Math.abs(p.x - head.x) + Math.abs(p.y - head.y);
-    const theirs = Math.abs(p.x - them.body[0].x) + Math.abs(p.y - them.body[0].y);
+  for (const pellet of world.pellets) {
+    const mine = Math.abs(pellet.x - head.x) + Math.abs(pellet.y - head.y);
+    let theirs = Infinity;
+    world.snakes.forEach((other, i) => {
+      if (i === seat || !other.alive) return;
+      const d = Math.abs(pellet.x - other.body[0].x) + Math.abs(pellet.y - other.body[0].y);
+      if (d < theirs) theirs = d;
+    });
     const cost = mine + (mine > theirs ? 12 : 0);
     if (cost < best) {
       best = cost;
-      target = p;
+      target = pellet;
     }
   }
 
@@ -330,6 +346,95 @@ function snakeSeeker(world: SnakeWorld, seat: Seat): SnakeInput {
 }
 
 /**
+ * The royale needs its own driver, and its own per-tick watching: a pellet
+ * under a snake or a body that has come apart is a bug that heals itself a
+ * step later, so checking only the final world would miss it.
+ */
+function runSnake(seats: number, seed: number, ticks: number) {
+  let world = snake.createWorld(seed, seats);
+  let pelletOnSnake = -1;
+  let brokenBody = -1;
+  for (let t = 0; t < ticks; t++) {
+    if (snake.result(world).over) return { world, ticks: t, pelletOnSnake, brokenBody };
+    const inputs = Array.from({ length: seats }, (_, s) => snakeSeeker(world, s));
+    world = snake.step(world, inputs, snake.dt);
+    if (
+      pelletOnSnake < 0 &&
+      !world.pellets.every((pellet) =>
+        world.snakes.every((s) => s.body.every((c) => c.x !== pellet.x || c.y !== pellet.y))
+      )
+    ) {
+      pelletOnSnake = t;
+    }
+    if (
+      brokenBody < 0 &&
+      !world.snakes.every((s) =>
+        s.body.every(
+          (c, i) =>
+            i === 0 || Math.abs(c.x - s.body[i - 1].x) + Math.abs(c.y - s.body[i - 1].y) === 1
+        )
+      )
+    ) {
+      brokenBody = t;
+    }
+  }
+  return { world, ticks, pelletOnSnake, brokenBody };
+}
+
+function checkSnakeRoyale(seats: number, seed: number) {
+  const name = `snake ${seats}p`;
+
+  const a = runSnake(seats, 12345, 1200).world;
+  const b = runSnake(seats, 12345, 1200).world;
+  const c = runSnake(seats, 999, 1200).world;
+  check(
+    `${name}: identical seed and inputs produce identical worlds`,
+    JSON.stringify(a) === JSON.stringify(b)
+  );
+  check(
+    `${name}: a different seed produces a different world`,
+    JSON.stringify(a) !== JSON.stringify(c)
+  );
+  {
+    let world = snake.createWorld(4242, seats);
+    for (let t = 0; t < 120; t++) {
+      const inputs = Array.from({ length: seats }, (_, s) => snakeSeeker(world, s));
+      world = snake.step(world, inputs, snake.dt);
+    }
+    const before = JSON.stringify(world);
+    snake.step(
+      world,
+      Array.from({ length: seats }, (_, s) => snakeSeeker(world, s)),
+      snake.dt
+    );
+    check(`${name}: step does not mutate the world it was given`, JSON.stringify(world) === before);
+  }
+
+  const { world, ticks, pelletOnSnake, brokenBody } = runSnake(seats, seed, 60 * 60 * 12);
+  const result = snake.result(world);
+  const w = world as SnakeWorld;
+  check(
+    `${name}: a match reaches a winner`,
+    result.over && result.winner !== null,
+    JSON.stringify(result)
+  );
+  check(
+    `${name}: the winner took the round target`,
+    Math.max(...w.scores) >= WIN_ROUNDS,
+    JSON.stringify(w.scores)
+  );
+  check(`${name}: a pellet never sat on a snake`, pelletOnSnake < 0, `tick ${pelletOnSnake}`);
+  check(`${name}: bodies stayed contiguous`, brokenBody < 0, `tick ${brokenBody}`);
+  check(
+    `${name}: every seat was dealt a snake and a score`,
+    w.snakes.length === seats && w.scores.length === seats
+  );
+  console.log(
+    `     (settled in ${ticks} ticks · ${(ticks / 60).toFixed(1)}s · ${w.round} rounds · ${w.scores.join("–")})`
+  );
+}
+
+/**
  * Volley: each slime tracks the ball while it is on their half and drifts back
  * to the middle when it is not, jumping once the ball is overhead and low
  * enough to reach. Crude, but it sustains rallies — which is what the floor,
@@ -347,6 +452,9 @@ function volleyRally(world: VolleyWorld, seat: Seat): VolleyInput {
     jump: onMyHalf && Math.abs(dx) < SLIME_R && ball.y > FLOOR_Y - 300,
   };
 }
+
+/** Seats 0 and 1 keep the duel's beats, so the two-player result is unchanged. */
+const BOMBER_BEATS = [37, 53, 43, 61] as const;
 
 const BOMBER_DIRS: readonly [number, number][] = [
   [0, -1],
@@ -383,7 +491,7 @@ function bomberRaider(world: BomberWorld, seat: Seat, tick: number): BomberInput
     break;
   }
 
-  input.drop = tick % (seat === 0 ? 37 : 53) === 0;
+  input.drop = tick % BOMBER_BEATS[seat] === 0;
   return input;
 }
 
@@ -432,6 +540,46 @@ function soccerStriker(world: SoccerWorld, seat: Seat, tick: number): SoccerInpu
   // Nose pointing the wrong way with no speed on means backing out, not grinding.
   const throttle = Math.abs(delta) > 2.1 && speed < 40 ? -1 : 1;
   return { throttle, steer, boost: behind && Math.abs(delta) < 0.3 };
+}
+
+/**
+ * Tanks, three and four up: a free-for-all bot that charges the nearest live
+ * rival with the gun on it. Each seat carries its own hull offset and its own
+ * trigger beat — identical bots in a symmetric arena drive in lockstep, trade
+ * shots on the same tick and draw every time, which is the trap the duel
+ * controller above already sidesteps.
+ */
+function tanksBrawl(world: TanksWorld, seat: Seat, tick: number): TanksInput {
+  const me = world.tanks[seat];
+  const idle: TanksInput = { turn: 0, drive: 0, aim: null, fire: false };
+  if (me.lives <= 0 || me.respawn > 0) return idle;
+
+  let target = -1;
+  let best = Infinity;
+  for (let j = 0; j < world.tanks.length; j++) {
+    if (j === seat) continue;
+    const other = world.tanks[j];
+    if (other.lives <= 0 || other.respawn > 0) continue;
+    const d = (other.x - me.x) ** 2 + (other.y - me.y) ** 2;
+    if (d < best) {
+      best = d;
+      target = j;
+    }
+  }
+  if (target < 0) return idle;
+
+  const them = world.tanks[target];
+  const bearing = Math.atan2(them.y - me.y, them.x - me.x);
+  let delta = bearing + seat * 0.45 - me.hull;
+  while (delta > Math.PI) delta -= Math.PI * 2;
+  while (delta < -Math.PI) delta += Math.PI * 2;
+
+  return {
+    turn: Math.max(-1, Math.min(1, delta * 3)),
+    drive: 1,
+    aim: bearing,
+    fire: tick % (3 + seat) !== 0,
+  };
 }
 
 async function main() {
@@ -685,6 +833,72 @@ async function main() {
       `     (${w.scores[0]}–${w.scores[1]} in ${ticks} ticks · ${(ticks / 60).toFixed(1)}s)`
     );
   }
+
+
+  for (const players of [3, 4]) {
+    console.log(`\n[1mFuse · ${players} players[0m`);
+    checkDeterminism(`bomber ${players}p`, bomber, bomberRaider, 900, players);
+    checkPurity(`bomber ${players}p`, bomber, bomberRaider, players);
+    {
+      const { world, ticks } = run(bomber, 5, 60 * 60 * 8, bomberRaider, true, players);
+      const result = bomber.result(world);
+      const w = world as BomberWorld;
+      check(
+        `bomber ${players}p: a match reaches a winner`,
+        result.over && result.winner !== null,
+        JSON.stringify(result)
+      );
+      check(
+        `bomber ${players}p: every loser is out of lives`,
+        w.bombers.filter((b) => b.lives <= 0).length === players - 1,
+        JSON.stringify(w.bombers.map((b) => b.lives))
+      );
+      check(
+        `bomber ${players}p: every bomb carried one pass flag per seat`,
+        w.bombs.every((b) => b.pass.length === players),
+        JSON.stringify(w.bombs.map((b) => b.pass.length))
+      );
+      console.log(`     (settled in ${ticks} ticks · ${(ticks / 60).toFixed(1)}s)`);
+    }
+    {
+      // Sudden death has to finish a crowd, not just a pair.
+      const idle = (): BomberInput => bomber.emptyInput();
+      const { world, ticks } = run(bomber, 17, 60 * 60 * 12, idle, true, players);
+      const w = world as BomberWorld;
+      check(`bomber ${players}p: sudden death ends a stalemate`, bomber.result(world).over);
+      check(
+        `bomber ${players}p: at most one idler survived it`,
+        w.bombers.filter((b) => b.lives > 0).length <= 1,
+        JSON.stringify(w.bombers.map((b) => b.lives))
+      );
+      console.log(`     (crushed in ${ticks} ticks · ${(ticks / 60).toFixed(1)}s)`);
+    }
+  }
+
+  for (const players of [3, 4]) {
+    console.log(`\n[1mTanks · ${players} players[0m`);
+    checkDeterminism(`tanks ${players}p`, tanks, tanksBrawl, 900, players);
+    checkPurity(`tanks ${players}p`, tanks, tanksBrawl, players);
+    const { world, ticks } = run(tanks, 11, 60 * 60 * 4, tanksBrawl, true, players);
+    const result = tanks.result(world);
+    const w = world as TanksWorld;
+    check(`tanks ${players}p: a free-for-all reaches a winner`, result.over, JSON.stringify(result));
+    check(
+      `tanks ${players}p: one hull is left standing`,
+      w.tanks.length === players && w.tanks.filter((t) => t.lives > 0).length === 1,
+      JSON.stringify(w.tanks.map((t) => t.lives))
+    );
+    check(
+      `tanks ${players}p: no hull escaped the arena`,
+      w.tanks.every((t) => t.x > 0 && t.x < tanks.width && t.y > 0 && t.y < tanks.height),
+      JSON.stringify(w.tanks.map((t) => [Math.round(t.x), Math.round(t.y)]))
+    );
+    console.log(`     (settled in ${ticks} ticks · ${(ticks / 60).toFixed(1)}s)`);
+  }
+
+  console.log("\n[1mSnake · three and four seats[0m");
+  checkSnakeRoyale(3, 5);
+  checkSnakeRoyale(4, 5);
 
   console.log(
     `\n[1m${passed} passed, ${failed} failed[0m` +

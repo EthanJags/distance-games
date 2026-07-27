@@ -243,6 +243,13 @@ const DIR_3: readonly (readonly [number, number])[] = [
   [0.5, SIN60],
 ];
 
+/** The same three, turned 30°: a second orbit, offset from the berths. */
+const DIR_3_OFF: readonly (readonly [number, number])[] = [
+  [-SIN60, -0.5],
+  [SIN60, -0.5],
+  [0, 1],
+];
+
 /**
  * Three seats. Every block is a square placed by bearing and radius, and the
  * bearings come in threes 120° apart, so each crew pulls out of its berth into
@@ -270,6 +277,13 @@ function triangleArena(roll: Roll, coin: Coin): Rect[] {
     block(dx, dy, shieldR, shieldS);
     block(-dx, -dy, flankR, flankS);
   }
+
+  // A third orbit, 30° off the berths, so the ground between the shields isn't
+  // a bare run. Turned the same way for all three, which keeps the whole
+  // layout a single 120° rotation of itself.
+  const wingR = roll(150, 195);
+  const wingS = roll(40, 60);
+  for (const [dx, dy] of DIR_3_OFF) block(dx, dy, wingR, wingS);
 
   // The middle is either open ground or a hub, equidistant from all three.
   if (coin()) {
@@ -312,10 +326,14 @@ function quarteredArena(roll: Roll, coin: Coin): Rect[] {
   // The middle is a cross or a ring of four. Both are unchanged by either
   // mirror, so neither quarter can claim it.
   if (coin()) {
+    // A cross, built as three rects that meet rather than two that overlap —
+    // a shell inside two solids at once would spend both its bounces there.
     const spineH = roll(150, 230);
     const spineW = roll(150, 230);
-    obstacles.push({ x: CX - 13, y: CY - spineH / 2, w: 26, h: spineH });
+    const arm = spineH / 2 - 13;
     obstacles.push({ x: CX - spineW / 2, y: CY - 13, w: spineW, h: 26 });
+    obstacles.push({ x: CX - 13, y: CY - 13 - arm, w: 26, h: arm });
+    obstacles.push({ x: CX - 13, y: CY + 13, w: 26, h: arm });
   } else {
     const gap = roll(34, 62);
     const side = roll(46, 74);

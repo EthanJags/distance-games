@@ -404,8 +404,6 @@ export default function TanksStage({
      * that were yellow take the colour of the seat they belong to.
      */
     const duel = seats === 2;
-    const youTint = duel ? ACCENT : CARD;
-    const youLabel = duel ? ACCENT : INK;
     const loadedTint = (idx: number) => (duel ? ACCENT : SEAT_COLOR[idx]);
     /** What your own gun's marks are painted in: the duel's yellow, or your seat. */
     const ownTint = (idx: number) => (duel && !hotseat ? ACCENT : SEAT_COLOR[idx]);
@@ -485,11 +483,26 @@ export default function TanksStage({
       if (mine) {
         // Your own hull wears a ring so you never hunt for it. In a duel that
         // ring is the affordance colour; with three or four crews yellow is a
-        // seat, so it becomes white — which belongs to no seat at all.
-        ctx.strokeStyle = youTint;
-        ctx.lineWidth = 2.5;
-        ctx.strokeRect(t.x - TANK_R - 6, t.y - TANK_R - 6, (TANK_R + 6) * 2, (TANK_R + 6) * 2);
-        text("YOU", t.x, t.y - TANK_R - 14, youLabel, 13, "center", "700");
+        // seat, so it becomes a black dashed ring on a white one — no seat owns
+        // either, and the pair reads on paper and on a wall alike.
+        const x = t.x - TANK_R - 6;
+        const y = t.y - TANK_R - 6;
+        const side = (TANK_R + 6) * 2;
+        if (duel) {
+          ctx.strokeStyle = ACCENT;
+          ctx.lineWidth = 2.5;
+          ctx.strokeRect(x, y, side, side);
+        } else {
+          ctx.strokeStyle = CARD;
+          ctx.lineWidth = 4.5;
+          ctx.strokeRect(x, y, side, side);
+          ctx.strokeStyle = INK;
+          ctx.lineWidth = 1.5;
+          ctx.setLineDash([5, 4]);
+          ctx.strokeRect(x, y, side, side);
+          ctx.setLineDash([]);
+        }
+        text("YOU", t.x, t.y - TANK_R - 14, duel ? ACCENT : INK, 13, "center", "700");
       }
     };
 
@@ -545,14 +558,14 @@ export default function TanksStage({
         for (let l = 0; l < MAX_LIVES; l++) {
           const lx = right ? edge - 13 - l * 17 : edge + l * 17;
           if (l < t.lives) {
+            // Black's pips get a white surround, so a full pip still reads as
+            // solid next to the empty ones rather than as another outline.
+            if (SEAT_EDGE[idx] !== INK) {
+              ctx.fillStyle = CARD;
+              ctx.fillRect(lx - 2, pipY - 2, 17, 17);
+            }
             ctx.fillStyle = color;
             ctx.fillRect(lx, pipY, 13, 13);
-            // A black pip on paper needs its own edge or it reads as a hole.
-            if (SEAT_EDGE[idx] !== INK) {
-              ctx.strokeStyle = CARD;
-              ctx.lineWidth = 1.5;
-              ctx.strokeRect(lx + 1.5, pipY + 1.5, 10, 10);
-            }
           } else {
             ctx.strokeStyle = FAINT;
             ctx.lineWidth = 2;
