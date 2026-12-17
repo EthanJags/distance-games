@@ -71,8 +71,11 @@ export function Lobby({ games }: { games: GameCard[] }) {
   const [joinCode, setJoinCode] = useState("");
   const [busy, setBusy] = useState<string | null>(null);
   /** Tagged with where it came from, so it is drawn beside the thing that was clicked. */
-  const [error, setErrorState] = useState<{ at: "start" | "join"; message: string } | null>(null);
-  const setError = (message: string | null, at: "start" | "join" = "join") =>
+  const [error, setErrorState] = useState<{
+    at: "session" | "start" | "join";
+    message: string;
+  } | null>(null);
+  const setError = (message: string | null, at: "session" | "start" | "join" = "join") =>
     setErrorState(message === null ? null : { at, message });
   /*
     Online sends a link to someone elsewhere; local puts both players on this
@@ -102,6 +105,25 @@ export function Lobby({ games }: { games: GameCard[] }) {
   function persistName(next: string) {
     setDraftName(next);
     storeName(next.trim());
+  }
+
+  /** An empty session: the players choose a game once they are in. */
+  async function startSession() {
+    setError(null);
+    setBusy("session");
+    try {
+      const res = await fetch("/api/rooms", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: "{}",
+      });
+      const data = await readJson<{ code?: string; error?: string }>(res);
+      if (!res.ok || !data.code) throw new Error(data.error ?? "Could not start a session");
+      router.push(`/r/${data.code}`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not start a session", "session");
+      setBusy(null);
+    }
   }
 
   async function startGame(gameId: string) {
@@ -190,7 +212,8 @@ export function Lobby({ games }: { games: GameCard[] }) {
           </h1>
 
           <p className="mt-7 max-w-[46ch] text-[1.0625rem] leading-[1.65] text-[var(--muted)]">
-            Pick a game, send the link, and play together in real time. No account, no install.
+            Start a session, send the link, and play game after game together in real time —
+            pick the next one when this one ends. No account, no install.
             Refresh or lose signal and you drop straight back into your seat.
           </p>
 
@@ -217,13 +240,14 @@ export function Lobby({ games }: { games: GameCard[] }) {
             put two "start" affordances on one page.
           */}
           <div className="mt-8 flex flex-wrap items-center gap-3">
-            <a href="#start" className={buttonClass("primary")}>
-              Start a game
-            </a>
+            <Button onClick={startSession} disabled={busy !== null}>
+              {busy === "session" ? "Starting…" : "Start a session"}
+            </Button>
             <a href="#join" className={buttonClass("ghost")}>
-              Join a game
+              Join with a code
             </a>
           </div>
+          {error?.at === "session" ? <ErrorNote message={error.message} /> : null}
         </div>
 
         {/* The art: four of twelve columns, top-aligned, deliberately subordinate. */}
@@ -310,7 +334,7 @@ export function Lobby({ games }: { games: GameCard[] }) {
             {solo
               ? "You against the machine. No room, no link, nobody to wait for."
               : mode === "online"
-              ? "Starts a room and gives you a link to send. You play from wherever you are."
+              ? "Opens a session with this game up next — it starts when your players arrive, and you can switch games after. Or start an empty session above and choose together."
                 : "Both players on this one keyboard. No room, no link, no waiting."}
           </p>
         </div>

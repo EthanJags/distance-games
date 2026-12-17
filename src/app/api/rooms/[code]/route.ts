@@ -20,14 +20,14 @@ export async function GET(_request: Request, ctx: { params: Promise<{ code: stri
   }
   if (!room) return Response.json({ error: "No room with that code" }, { status: 404 });
 
-  const game = getGame(room.gameId);
+  const game = room.gameId === null ? undefined : getGame(room.gameId);
   const seatsTaken = room.players.filter((p) => p !== null).length;
 
   return Response.json({
     code: room.code,
     gameId: room.gameId,
-    gameName: game?.name ?? room.gameId,
+    gameName: game?.name ?? null,
     seatsTaken,
-    full: seatsTaken >= 2,
+    full: seatsTaken >= room.capacity,
   });
 }

@@ -6,6 +6,10 @@ export type ClientMessage =
   | { t: "join"; code: string; playerId: string; name: string }
   | { t: "move"; move: unknown }
   | { t: "rematch" }
+  /** Start this game with everyone here. Only while choosing, or once a game is over. */
+  | { t: "pick"; gameId: string }
+  /** Leave the current game and go back to choosing. Abandons a game in progress. */
+  | { t: "choose" }
   | { t: "ping" }
   /**
    * Opaque payload relayed to the other seat, untouched. Realtime games use
@@ -17,15 +21,35 @@ export type ClientMessage =
 
 export type RoomSnapshot = {
   code: string;
-  gameId: string;
-  gameName: string;
-  /** The receiving player's seat. */
+  /** The game being played, or null while the session is choosing. */
+  gameId: string | null;
+  gameName: string | null;
+  /** A game that will start by itself once `seats` people are here. */
+  queued: { gameId: string; gameName: string; seats: number } | null;
+  /** The receiving player's session seat. */
   seat: Seat;
+  /** Everyone in the session, by session seat. Length is the session's capacity. */
+  members: (PlayerMeta | null)[];
+  /** Live connection state per session seat. */
+  memberPresence: boolean[];
+  /**
+   * False when the receiver arrived after the current game was dealt: they
+   * watch this one and are dealt into the next. Always true while choosing.
+   */
+  playing: boolean;
+  /**
+   * The current game's seats — the first `seatCount` members. Empty while
+   * choosing. Boards and stages are handed these, never `members`.
+   */
   players: (PlayerMeta | null)[];
   presence: boolean[];
-  /** How many seats this room holds. */
+  /** How many seats the current game holds. 0 while choosing. */
   seatCount: number;
-  /** Result of `game.view(state, seat)` — already stripped of hidden info. */
+  /**
+   * Result of `game.view(state, seat)` — already stripped of hidden info. Null
+   * while choosing, and for someone watching, who would otherwise be handed a
+   * seat's private view.
+   */
   view: unknown;
   isMyTurn: boolean;
   /**
@@ -37,9 +61,10 @@ export type RoomSnapshot = {
   result: GameResult;
   /** Game-supplied status line, if the game provides one. */
   status: string | null;
+  /** Games won, by session seat, across every game this session has played. */
   wins: number[];
   draws: number;
-  /** Player ids that have asked for a rematch. */
+  /** Player ids that have asked to play the same game again. */
   rematchVotes: string[];
   version: number;
 };

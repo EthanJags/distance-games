@@ -1,5 +1,5 @@
 import Redis from "ioredis";
-import type { Room } from "@/lib/room";
+import { upgradeRoom, type Room } from "@/lib/room";
 
 /**
  * Room persistence and cross-instance fan-out.
@@ -100,7 +100,7 @@ class RedisStore implements RoomStore {
 
   async get(code: string): Promise<Room | null> {
     const raw = await this.pub.get(roomKey(code));
-    return raw ? (JSON.parse(raw) as Room) : null;
+    return raw ? upgradeRoom(JSON.parse(raw) as Room) : null;
   }
 
   async mutate(code: string, fn: MutateFn): Promise<MutateResult> {
@@ -114,7 +114,7 @@ class RedisStore implements RoomStore {
           return { ok: false, error: "That room no longer exists" };
         }
 
-        const result = fn(JSON.parse(raw) as Room);
+        const result = fn(upgradeRoom(JSON.parse(raw) as Room));
         if (!result.ok) {
           await this.pub.unwatch();
           return result;

@@ -19,6 +19,8 @@ export type RealtimeRecord = {
   round: number;
   /** Seed the host uses to build the world, so a rematch isn't a replay. */
   seed: number;
+  /** Seats in this match, so a reported winner can be checked against it. */
+  players: number;
 };
 
 export type RealtimeMove = { type: "result"; winner: PlayerIndex | null };
@@ -43,7 +45,7 @@ export function realtimeServerGame(
     // shape so the method itself cannot simply be copied across.
     solo: typeof def.bot === "function",
 
-    createInitial(firstPlayer, gameIndex): RealtimeRecord {
+    createInitial(firstPlayer, gameIndex, playerCount): RealtimeRecord {
       // Derived, never random: `createInitial` must be pure, and both peers
       // have to build byte-identical starting worlds from this number.
       const round = gameIndex ?? 0;
@@ -52,6 +54,7 @@ export function realtimeServerGame(
         winner: null,
         round,
         seed: (round * 2654435761 + firstPlayer * 40503 + 1) >>> 0,
+        players: playerCount ?? 2,
       };
     },
 
@@ -67,7 +70,10 @@ export function realtimeServerGame(
       if (state.over) return { ok: false, error: "Match is already over" };
       if (!move || move.type !== "result") return { ok: false, error: "Unknown move" };
       const winner = move.winner;
-      if (winner !== null && winner !== 0 && winner !== 1) {
+      // Any seat in the match can win, not only the first two: three- and
+      // four-player matches reported seats 2 and 3 and had them refused.
+      const seats = state.players ?? 2;
+      if (winner !== null && !(Number.isInteger(winner) && winner >= 0 && winner < seats)) {
         return { ok: false, error: "Invalid winner" };
       }
       return { ok: true, state: { ...state, over: true, winner } };

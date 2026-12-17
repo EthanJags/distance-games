@@ -16,24 +16,50 @@ export type RoomPlayer = {
   userId?: string | null;
 };
 
+/**
+ * A session: a group of up to `capacity` people who play a series of games
+ * together from one link.
+ *
+ * The room is not tied to a game. While `gameId` is null the players are
+ * choosing; once someone picks, the game is dealt to everyone seated at that
+ * moment, and when it ends they can play it again or go back to choosing. The
+ * scoreboard belongs to the session, so it carries across games.
+ *
+ * Seats are session seats, filled from 0 and never left gaps in. A game is
+ * always played by seats `0 .. seatCount-1`, so a game seat and a session seat
+ * are the same number and `wins` can be indexed by either.
+ */
 export type Room = {
   code: string;
-  gameId: GameId;
-  /** How many seats this room holds. Fixed when the room is created. */
+  /** The game being played, or null while the session is choosing. */
+  gameId: GameId | null;
+  /**
+   * A game to start by itself once `seats` people are here. This is what a
+   * card on the landing page does: it opens a session with that game queued,
+   * so sending the link still drops your friend straight into it.
+   */
+  queued: { gameId: GameId; seats: number } | null;
+  /** Most people the session holds. Fixed when it is created. */
+  capacity: number;
+  /** Players in the current game: seats `0 .. seatCount-1`. 0 while choosing. */
   seatCount: number;
-  /** Index is the seat, length is `seatCount`. null means the seat is open. */
+  /** Index is the session seat, length is `capacity`. null means the seat is open. */
   players: (RoomPlayer | null)[];
+  /** The current game's state, or null while choosing. */
   state: unknown;
   version: number;
   createdAt: number;
-  /** Player ids who have asked for a rematch since the current game ended. */
+  /** Player ids who have asked to play the same game again since it ended. */
   rematchVotes: string[];
-  /** Games won, by seat, across this session. */
+  /** Games won, by session seat, across the whole session. */
   wins: number[];
   draws: number;
-  /** Seat that moves first next game — rotates so the advantage evens out. */
+  /** Seat that moved first in the current or most recent game. */
   firstSeat: Seat;
 };
+
+/** The largest table any game sets. */
+export const SESSION_CAPACITY = 4;
 
 const CODE_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"; // no O/0/I/1/L
 export const CODE_LENGTH = 6;
@@ -52,25 +78,56 @@ export function normalizeCode(input: string): string {
   return input.toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, CODE_LENGTH);
 }
 
-export function createRoom(code: string, gameId: GameId, seatCount = 2): Room {
-  const game = getGame(gameId);
-  if (!game) throw new Error(`Unknown game: ${gameId}`);
-  if (!supportsSeats(game, seatCount)) {
-    throw new Error(`${game.name} does not seat ${seatCount} players`);
+/**
+ * Opens a session. With `queued` it starts that game by itself as soon as
+ * enough people have arrived; without, the players choose once they are in.
+ */
+export function createRoom(
+  code: string,
+  queued: { gameId: GameId; seats: number } | null = null
+): Room {
+  if (queued) {
+    const game = getGame(queued.gameId);
+    if (!game) throw new Error(`Unknown game: ${queued.gameId}`);
+    if (!supportsSeats(game, queued.seats)) {
+      throw new Error(`${game.name} does not seat ${queued.seats} players`);
+    }
   }
   return {
     code,
-    gameId,
-    seatCount,
-    players: Array.from({ length: seatCount }, () => null),
-    state: game.createInitial(0, 0, seatCount),
+    gameId: null,
+    queued,
+    capacity: SESSION_CAPACITY,
+    seatCount: 0,
+    players: Array.from({ length: SESSION_CAPACITY }, () => null),
+    state: null,
     version: 0,
     createdAt: Date.now(),
     rematchVotes: [],
-    wins: Array.from({ length: seatCount }, () => 0),
+    wins: Array.from({ length: SESSION_CAPACITY }, () => 0),
     draws: 0,
-    firstSeat: 0,
+    // Seat 0 moves first in the first game, because `startGame` advances this.
+    firstSeat: -1,
   };
+}
+
+/**
+ * Rooms written before sessions existed were one game for a fixed number of
+ * seats. They read as a session already in that game, with no room to grow.
+ */
+export function upgradeRoom(room: Room): Room {
+  if (typeof room.capacity === "number") return room;
+  return { ...room, capacity: room.seatCount, queued: null, firstSeat: room.firstSeat ?? 0 };
+}
+
+/** How many seats are taken. Seats fill from 0, so this is also the next free one. */
+export function seatedCount(room: Room): number {
+  return room.players.filter((p) => p !== null).length;
+}
+
+/** True when a seat is playing the current game, rather than waiting for the next. */
+export function inGame(room: Room, seat: Seat): boolean {
+  return room.gameId !== null && seat < room.seatCount;
 }
 
 export function seatOf(room: Room, playerId: string): Seat | null {
@@ -103,30 +160,75 @@ export function seatPlayer(
     return { ok: true, seat: existing, changed: false };
   }
 
-  for (let seat = 0; seat < room.seatCount; seat++) {
+  for (let seat = 0; seat < room.capacity; seat++) {
     if (room.players[seat] == null) {
       room.players[seat] = { id: playerId, name, userId };
       return { ok: true, seat, changed: true };
     }
   }
-  return { ok: false, error: "This room is full" };
+  return { ok: false, error: "This session is full" };
 }
 
-/** Resets the board for another game, alternating who moves first. */
-export function startRematch(room: Room): Room {
-  const game = getGame(room.gameId);
-  if (!game) throw new Error(`Unknown game: ${room.gameId}`);
-  const nextFirst: Seat = (room.firstSeat + 1) % room.seatCount;
-  // Matches already finished in this room. Monotonic, so engines that need
-  // variety between rounds get a genuinely new value each time rather than
-  // cycling through a short set.
+/**
+ * Deals a game to everyone seated, and rotates who moves first.
+ *
+ * `present` lists the player ids connected right now. Anyone seated but gone is
+ * dropped from the session first — otherwise one closed tab would hold a chair
+ * forever and every game after it would wait on someone who is not coming
+ * back. Their score goes with them; if they return they sit down fresh.
+ *
+ * Fails, changing nothing, when the game cannot seat that many.
+ */
+export function startGame(
+  room: Room,
+  gameId: GameId,
+  present: ReadonlySet<string>
+): { ok: true; room: Room } | { ok: false; error: string } {
+  const game = getGame(gameId);
+  if (!game) return { ok: false, error: "Unknown game" };
+
+  const keep = room.players
+    .map((player, seat) => ({ player, seat }))
+    .filter((e): e is { player: RoomPlayer; seat: Seat } => e.player !== null && present.has(e.player.id));
+  const count = keep.length;
+
+  if (count < 2) return { ok: false, error: "Wait for someone to join first" };
+  if (!supportsSeats(game, count)) {
+    const fits = (game.seats ?? [2]).join(" or ");
+    return { ok: false, error: `${game.name} is for ${fits} players — there are ${count} of you` };
+  }
+
+  const players: (RoomPlayer | null)[] = Array.from({ length: room.capacity }, () => null);
+  const wins = Array.from({ length: room.capacity }, () => 0);
+  keep.forEach((e, i) => {
+    players[i] = e.player;
+    wins[i] = room.wins[e.seat] ?? 0;
+  });
+
+  const firstSeat: Seat = (room.firstSeat + 1 + count) % count;
+  // Games already finished in this session. Monotonic, so engines that need
+  // variety between rounds get a genuinely new value each time.
   const gameIndex = room.wins.reduce((a, b) => a + b, 0) + room.draws;
+
   return {
-    ...room,
-    state: game.createInitial(nextFirst, gameIndex, room.seatCount),
-    rematchVotes: [],
-    firstSeat: nextFirst,
+    ok: true,
+    room: {
+      ...room,
+      gameId,
+      queued: null,
+      seatCount: count,
+      players,
+      wins,
+      state: game.createInitial(firstSeat, gameIndex, count),
+      rematchVotes: [],
+      firstSeat,
+    },
   };
+}
+
+/** Puts the session back to choosing. The scoreboard stays. */
+export function backToChoosing(room: Room): Room {
+  return { ...room, gameId: null, queued: null, seatCount: 0, state: null, rematchVotes: [] };
 }
 
 /** Records the outcome of a finished game onto the session scoreboard. */

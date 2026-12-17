@@ -122,6 +122,14 @@ class Player {
     this.send({ t: "rematch" });
   }
 
+  pick(gameId: string) {
+    this.send({ t: "pick", gameId });
+  }
+
+  choose() {
+    this.send({ t: "choose" });
+  }
+
   close() {
     this.ws?.close();
     this.ws = null;
@@ -136,11 +144,12 @@ class Player {
   }
 }
 
-async function createRoom(gameId: string): Promise<string> {
+/** A session with `gameId` queued, or an empty one when it is omitted. */
+async function createRoom(gameId?: string): Promise<string> {
   const res = await fetch(`${HTTP}/api/rooms`, {
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify({ gameId }),
+    body: JSON.stringify(gameId ? { gameId } : {}),
   });
   const data = (await res.json()) as { code?: string; error?: string };
   if (!data.code) throw new Error(`create room failed: ${data.error}`);
@@ -158,8 +167,9 @@ async function seatTwo(gameId: string, labels: [string, string] = ["A", "B"]) {
   await b.connect();
   b.join(code, "Baz");
   await b.until("seat", () => b.snapshot !== null);
-  await a.until("opponent seated", () => a.snapshot?.players[1] !== null);
-  await b.until("opponent seated", () => b.snapshot?.players[0] !== null);
+  // The queued game starts once both are in; wait until each has been dealt it.
+  await a.until("game dealt", () => a.snapshot?.gameId === gameId && a.snapshot.view !== null);
+  await b.until("game dealt", () => b.snapshot?.gameId === gameId && b.snapshot.view !== null);
   return { code, a, b };
 }
 
@@ -426,15 +436,35 @@ async function testReconnectAndCapacity() {
   check("opponent sees the reconnection", b.snapshot?.presence[0] === true);
   check("version advanced past the drop", (b.snapshot?.version ?? 0) > versionBeforeDrop);
 
-  // A third person cannot squeeze in.
+  // A third person joins mid-game: seated in the session, watching this game.
   const c = new Player("C");
   await c.connect();
   c.join(code, "Cid");
-  await c.until("rejection", () => c.fatal !== null);
-  check("a third player is turned away", c.fatal === "This room is full", String(c.fatal));
+  await c.until("seated as a watcher", () => c.snapshot !== null);
+  check("a late arrival gets a session seat", c.seat === 2, String(c.seat));
+  check("a late arrival watches rather than plays", c.snapshot?.playing === false);
+  check("a watcher is shown no seat's view", c.snapshot?.view === null);
+  c.errors = [];
+  c.move({ col: 0 });
+  await c.until("watcher's move refused", () => c.errors.length > 0);
+  check("a watcher cannot move", c.errors.length > 0);
+  check("the game still has two seats", c.snapshot?.seatCount === 2);
+
+  // The session holds four; a fifth is turned away.
+  const d = new Player("D");
+  await d.connect();
+  d.join(code, "Dot");
+  await d.until("seated", () => d.snapshot !== null);
+  const e = new Player("E");
+  await e.connect();
+  e.join(code, "Eve");
+  await e.until("rejection", () => e.fatal !== null);
+  check("a fifth player is turned away", e.fatal === "This session is full", String(e.fatal));
+  d.close();
+  e.close();
 
   // Joining a code that was never issued fails cleanly.
-  const ghost = new Player("D");
+  const ghost = new Player("G");
   await ghost.connect();
   ghost.join("ZZZZZZ", "Ghost");
   await ghost.until("missing room", () => ghost.fatal !== null);
@@ -529,6 +559,81 @@ async function testRealtime() {
   b.close();
 }
 
+/** One link, many games: choosing, switching, late arrivals, and the shared scoreboard. */
+async function testSession() {
+  console.log("\n\x1b[1mSessions\x1b[0m");
+  const code = await createRoom();
+  const a = new Player("A");
+  const b = new Player("B");
+  await a.connect();
+  a.join(code, "Ada");
+  await a.until("seat", () => a.snapshot !== null);
+  check("an empty session opens with no game", a.snapshot?.gameId === null);
+  await b.connect();
+  b.join(code, "Baz");
+  await b.until("seat", () => b.snapshot !== null);
+  await a.until("both in the session", () => a.snapshot?.memberPresence[1] === true);
+  check("nothing starts until someone picks", a.snapshot?.gameId === null);
+
+  a.pick("connect4");
+  await b.until("game dealt", () => b.snapshot?.gameId === "connect4");
+  check("both are playing it", b.snapshot?.playing === true && b.snapshot?.seatCount === 2);
+
+  // Picking again mid-game is refused.
+  a.errors = [];
+  a.pick("dots");
+  await a.until("mid-game pick refused", () => a.errors.length > 0);
+  check("you cannot switch games mid-game by picking", a.snapshot?.gameId === "connect4");
+
+  // Win one, so there is a score to carry.
+  const first = a.snapshot?.isMyTurn ? a : b;
+  const second = first === a ? b : a;
+  for (let i = 0; i < 3; i++) {
+    await moveAndSync(first, second, { col: 0 });
+    await moveAndSync(second, first, { col: 1 });
+  }
+  await moveAndSync(first, second, { col: 0 });
+  check("the game ends", a.snapshot?.result.over === true);
+  const firstSeat = first.seat!;
+
+  // Choose another game: back to the chooser, score intact.
+  b.choose();
+  await a.until("back to choosing", () => a.snapshot?.gameId === null);
+  check("choosing keeps the scoreboard", a.snapshot?.wins[firstSeat] === 1);
+
+  // A third player arrives while choosing, and is dealt into the next pick.
+  const c = new Player("C");
+  await c.connect();
+  c.join(code, "Cid");
+  await c.until("seat", () => c.snapshot !== null);
+  await a.until("three here", () => a.snapshot?.memberPresence[2] === true);
+  a.errors = [];
+  a.pick("chess");
+  await a.until("chess refused for three", () => a.errors.length > 0);
+  check("a game that can't seat everyone is refused", a.snapshot?.gameId === null, a.errors[0]);
+  c.pick("dots");
+  await a.until("dots for three", () => a.snapshot?.gameId === "dots");
+  await c.until("dots for three", () => c.snapshot?.gameId === "dots");
+  check("a three-player game seats all three", c.snapshot?.seatCount === 3 && c.snapshot?.playing === true);
+  check("the score follows its player", a.snapshot?.wins[firstSeat] === 1);
+
+  // Ending a game in progress goes back to choosing without scoring it.
+  c.choose();
+  await a.until("abandoned", () => a.snapshot?.gameId === null);
+  check("an abandoned game scores nothing", (a.snapshot?.wins.reduce((x, y) => x + y, 0) ?? 0) === 1);
+
+  // Someone who has left is dropped when the next game is dealt.
+  c.close();
+  await a.until("C gone", () => a.snapshot?.memberPresence[2] === false);
+  a.pick("connect4");
+  await b.until("duel dealt", () => b.snapshot?.gameId === "connect4");
+  check("a player who left is not dealt in", b.snapshot?.seatCount === 2);
+  check("and leaves the session", b.snapshot?.members[2] === null);
+
+  a.close();
+  b.close();
+}
+
 async function main() {
   console.log(`[1mDistance Games — two-player end-to-end[0m`);
   console.log(`http ${HTTP}  ws ${WS}`);
@@ -537,6 +642,7 @@ async function main() {
   await testDots();
   await testBattleship();
   await testReconnectAndCapacity();
+  await testSession();
   await testRealtime();
 
   await sleep(200);
