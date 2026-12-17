@@ -24,6 +24,7 @@ export const BOARDS: Record<string, AnyBoard> = {
   dots: board(() => import("./dots/Board") as never),
   battleship: board(() => import("./battleship/Board") as never),
   chess: board(() => import("./chess/Board") as never),
+  "chess-odds": board(() => import("./chess/OddsBoard") as never),
   poker: board(() => import("./poker/Board") as never),
 };
 

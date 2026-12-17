@@ -221,7 +221,11 @@ function LocalTurnBased({
         <div className="flex items-center gap-2.5">
           <SeatMark seat={seat} />
           <span className="display text-xl">
-            {result.over ? "Game over" : `${players[seat]?.name}'s turn`}
+            {result.over
+              ? "Game over"
+              : solo && seat === viewer
+                ? "Your turn"
+                : `${players[seat]?.name}'s turn`}
           </span>
         </div>
         {needsManualPass ? (

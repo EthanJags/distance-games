@@ -604,6 +604,31 @@ function PokerPlate() {
   );
 }
 
+function ChessOddsPlate() {
+  // The chess plate's checker, with one hollow piece lifted off the board and
+  // set aside — what the game is about. The yellow bar is the gap it leaves.
+  const cell = 26;
+  const dark = [];
+  for (let i = 0; i < 7; i++) {
+    for (let j = 0; j < 5; j++) {
+      if ((i + j) % 2 !== 0) continue;
+      dark.push(
+        <rect key={`${i}-${j}`} x={(i - 1) * cell + 16} y={(j - 1) * cell + 6} width={cell} height={cell} fill="var(--faint)" />,
+      );
+    }
+  }
+  return (
+    <Plate>
+      {dark}
+      <rect x="29" y="58" width="26" height="6" fill={YELLOW} />
+      <circle cx="42" cy="45" r="10" fill={BLUE} />
+      <rect x="112" y="14" width="22" height="22" fill={PAPER} stroke={RED} strokeWidth="3.5" />
+      <path d="M 97 25 H 68" stroke={INK} strokeWidth="3.5" />
+      <path d="M 68 25 L 76 19 M 68 25 L 76 31" stroke={INK} strokeWidth="3.5" fill="none" />
+    </Plate>
+  );
+}
+
 /** Fallback for a game registered without a plate of its own. */
 function GenericPlate({ index }: { index: number }) {
   const color = [RED, BLUE, YELLOW][index % 3];
@@ -631,6 +656,7 @@ const PLATES: Record<string, () => React.JSX.Element> = {
   bomber: BomberPlate,
   soccer: SoccerPlate,
   chess: ChessPlate,
+  "chess-odds": ChessOddsPlate,
   poker: PokerPlate,
 };
 
