@@ -672,6 +672,27 @@ async function testPoker() {
   b.close();
 }
 
+/** Odds chess: setup is open to either seat, then it is plain chess with a piece missing. */
+async function testChessOdds() {
+  console.log("\n\x1b[1mOdds chess\x1b[0m");
+  const { a, b } = await seatTwo("chess-odds");
+  check("nobody holds the turn while choosing odds", a.snapshot?.turnSeat === null);
+  b.errors = [];
+  b.move({ from: 52, to: 36 });
+  await b.until("refusal", () => b.errors.length > 0);
+  check("no chess moves before the odds are set", b.errors.length > 0);
+  // The second seat sets them: either player may.
+  b.move({ type: "odds", giver: 0, piece: "q" });
+  await a.until("game on", () => (a.view<{ phase: string }>()).phase === "play");
+  const v = a.view<{ phase: string; game: { board: string; whiteSeat: number } }>();
+  const queen = v.game.whiteSeat === 0 ? "Q" : "q";
+  check("the giver's queen is off the board", !v.game.board.includes(queen));
+  check("the other side keeps theirs", v.game.board.includes(queen === "Q" ? "q" : "Q"));
+  check("White now holds the turn", a.snapshot?.turnSeat === v.game.whiteSeat);
+  a.close();
+  b.close();
+}
+
 async function main() {
   console.log(`[1mDistance Games — two-player end-to-end[0m`);
   console.log(`http ${HTTP}  ws ${WS}`);
@@ -682,6 +703,7 @@ async function main() {
   await testReconnectAndCapacity();
   await testSession();
   await testPoker();
+  await testChessOdds();
   await testRealtime();
 
   await sleep(200);

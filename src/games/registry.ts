@@ -1,5 +1,6 @@
 import { battleship } from "./battleship/engine";
 import { chess } from "./chess/engine";
+import { chessOdds } from "./chess/odds";
 import { connect4 } from "./connect4/engine";
 import { dotsAndBoxes } from "./dots/engine";
 import { poker } from "./poker/engine";
@@ -21,6 +22,7 @@ export const GAME_LIST: GameDef[] = [
   dotsAndBoxes as GameDef,
   battleship as GameDef,
   chess as GameDef,
+  chessOdds as GameDef,
   poker as GameDef,
   ...REALTIME_LIST.map((game) => realtimeServerGame(game) as GameDef),
 ];
