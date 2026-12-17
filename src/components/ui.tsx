@@ -1,6 +1,6 @@
 "use client";
 
-import type { ReactNode } from "react";
+import type { CSSProperties, ReactNode } from "react";
 import type { PlayerMeta, Seat } from "@/games/types";
 import { seatColor, seatColorSoft } from "@/games/types";
 
@@ -13,12 +13,18 @@ export function Panel({
   children,
   className = "",
   inset = false,
+  style,
 }: {
   children: ReactNode;
   className?: string;
   inset?: boolean;
+  style?: CSSProperties;
 }) {
-  return <div className={`${inset ? "frame-sunken" : "frame"} ${className}`}>{children}</div>;
+  return (
+    <div className={`${inset ? "frame-sunken" : "frame"} ${className}`} style={style}>
+      {children}
+    </div>
+  );
 }
 
 export function Eyebrow({ children, className = "" }: { children: ReactNode; className?: string }) {

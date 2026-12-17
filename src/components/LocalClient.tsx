@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { createElement, useMemo } from "react";
+import { createElement, useMemo, useSyncExternalStore } from "react";
 import { TouchControls } from "@/components/TouchControls";
 import { Button, Eyebrow, Panel, SeatMark, StatusLine } from "@/components/ui";
 import { getBoard } from "@/games/boards";
@@ -97,6 +97,8 @@ function Missing({ what, id }: { what: string; id: string }) {
   );
 }
 
+const noSubscribe = () => () => {};
+
 export function LocalClient({
   gameId,
   seatCount = 2,
@@ -106,6 +108,13 @@ export function LocalClient({
   seatCount?: number;
   solo?: boolean;
 }) {
+  /*
+    Local play is built entirely in the browser. Rendering it on the server too
+    would build the opening state twice, and a game that deals from real
+    entropy (poker) deals different cards each time — a hydration mismatch.
+  */
+  const hydrated = useSyncExternalStore(noSubscribe, () => true, () => false);
+  if (!hydrated) return null;
   const realtime = getRealtimeGame(gameId);
   if (realtime) return <LocalRealtime gameId={gameId} seatCount={seatCount} solo={solo} />;
   const turn = getGame(gameId);
@@ -182,6 +191,8 @@ function LocalTurnBased({
   const {
     state,
     seat,
+    viewer,
+    canMove,
     view,
     result,
     error,
@@ -199,7 +210,7 @@ function LocalTurnBased({
   const board = getBoard(gameId);
   if (!board) return <Missing what="board" id={gameId} />;
 
-  const status = game.statusFor?.(state, seat) ?? null;
+  const status = game.statusFor?.(state, viewer) ?? null;
 
   return (
     <Shell title={`${game.name.toUpperCase()} · LOCAL`}>
@@ -245,8 +256,8 @@ function LocalTurnBased({
         <div className="mt-4">
           {createElement(board, {
             view: view as never,
-            seat,
-            isMyTurn: !result.over,
+            seat: viewer,
+            isMyTurn: canMove,
             result,
             players,
             presence: allPresent(seatCount),

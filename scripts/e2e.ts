@@ -634,6 +634,44 @@ async function testSession() {
   b.close();
 }
 
+type PokerViewE2E = {
+  holes: number[][];
+  toAct: number | null;
+  hand: number;
+  stacks: number[];
+  totals: number[];
+  seeds?: unknown;
+  deck?: unknown;
+};
+
+/** Poker online: hidden hole cards, turn enforcement, and a hand settling. */
+async function testPoker() {
+  console.log("\n\x1b[1mPoker\x1b[0m");
+  const { a, b } = await seatTwo("poker");
+  const va = a.view<PokerViewE2E>();
+  const vb = b.view<PokerViewE2E>();
+  check("each player sees their own two cards", va.holes[0].every((c) => c >= 0) && vb.holes[1].every((c) => c >= 0));
+  check("nobody sees the other's cards", va.holes[1].every((c) => c === -1) && vb.holes[0].every((c) => c === -1));
+  check("the deck and seeds never reach a client", va.seeds === undefined && va.deck === undefined);
+
+  const mover = va.toAct === 0 ? a : b;
+  const other = mover === a ? b : a;
+  other.errors = [];
+  other.move({ type: "call" });
+  await other.until("out-of-turn rejection", () => other.errors.length > 0);
+  check("acting out of turn is rejected", other.errors.length > 0);
+
+  await moveAndSync(mover, other, { type: "fold" });
+  const after = a.view<PokerViewE2E>();
+  check("a fold settles the hand and deals the next", after.hand === 2);
+  check(
+    "chips are conserved",
+    after.stacks.reduce((x, y) => x + y, 0) + after.totals.reduce((x, y) => x + y, 0) === 2000
+  );
+  a.close();
+  b.close();
+}
+
 async function main() {
   console.log(`[1mDistance Games — two-player end-to-end[0m`);
   console.log(`http ${HTTP}  ws ${WS}`);
@@ -643,6 +681,7 @@ async function main() {
   await testBattleship();
   await testReconnectAndCapacity();
   await testSession();
+  await testPoker();
   await testRealtime();
 
   await sleep(200);
