@@ -1,6 +1,6 @@
 import { getGame } from "@/games/registry";
 import { normalizeCode } from "@/lib/room";
-import { getStore } from "@/server/store";
+import { getStore, STORE_DOWN } from "@/server/store";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -11,7 +11,13 @@ export async function GET(_request: Request, ctx: { params: Promise<{ code: stri
   const code = normalizeCode(raw ?? "");
   if (!code) return Response.json({ error: "Invalid code" }, { status: 400 });
 
-  const room = await getStore().get(code);
+  let room;
+  try {
+    room = await getStore().get(code);
+  } catch (err) {
+    console.error("[rooms] store unavailable", err);
+    return Response.json(STORE_DOWN, { status: 503 });
+  }
   if (!room) return Response.json({ error: "No room with that code" }, { status: 404 });
 
   const game = getGame(room.gameId);

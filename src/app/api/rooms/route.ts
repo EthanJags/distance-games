@@ -1,7 +1,7 @@
 import { getGame } from "@/games/registry";
 import { supportsSeats } from "@/games/types";
 import { createRoom, generateCode } from "@/lib/room";
-import { getStore } from "@/server/store";
+import { getStore, STORE_DOWN } from "@/server/store";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -36,12 +36,19 @@ export async function POST(request: Request) {
 
   const store = getStore();
 
-  // Codes are short enough to be read aloud, so collisions are possible.
-  for (let attempt = 0; attempt < 8; attempt++) {
-    const code = generateCode();
-    if (await store.get(code)) continue;
-    await store.create(createRoom(code, gameId, seatCount));
-    return Response.json({ code });
+  try {
+    // Codes are short enough to be read aloud, so collisions are possible.
+    for (let attempt = 0; attempt < 8; attempt++) {
+      const code = generateCode();
+      if (await store.get(code)) continue;
+      await store.create(createRoom(code, gameId, seatCount));
+      return Response.json({ code });
+    }
+  } catch (err) {
+    // Without this the client gets an empty 500 it cannot parse, and the card
+    // just stops saying "Starting…" with no word on why.
+    console.error("[rooms] store unavailable", err);
+    return Response.json(STORE_DOWN, { status: 503 });
   }
 
   return Response.json({ error: "Could not allocate a room code" }, { status: 503 });

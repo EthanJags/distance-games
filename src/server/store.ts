@@ -11,6 +11,11 @@ import type { Room } from "@/lib/room";
  * instance relays to whichever sockets it happens to be holding.
  */
 
+/** What the HTTP routes answer when the store cannot be reached at all. */
+export const STORE_DOWN = {
+  error: "Online play is down right now — the game server can't reach its database. Same-screen and 1P still work.",
+};
+
 const ROOM_TTL_SECONDS = 60 * 60 * 12; // rooms are ephemeral; 12h is plenty
 const PRESENCE_TTL_SECONDS = 30; // refreshed by heartbeat well inside this
 

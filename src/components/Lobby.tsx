@@ -39,6 +39,29 @@ export type GameCard = {
   solo: boolean;
 };
 
+/**
+ * A failed request's body, or `{}` when there isn't one. A crashed function
+ * answers with an empty or HTML body, and letting `res.json()` throw on that
+ * would replace the useful "could not start" message with a parser error.
+ */
+async function readJson<T extends object>(res: Response): Promise<Partial<T>> {
+  try {
+    return (await res.json()) as Partial<T>;
+  } catch {
+    return {};
+  }
+}
+
+function ErrorNote({ message }: { message: string }) {
+  return (
+    <p className="mt-6" role="alert">
+      <span className="inline-block bg-[var(--p0)] px-3 py-1.5 text-sm font-medium text-white">
+        {message}
+      </span>
+    </p>
+  );
+}
+
 export function Lobby({ games }: { games: GameCard[] }) {
   const router = useRouter();
   const storedName = useSyncExternalStore(subscribeName, getStoredName, getServerName);
@@ -47,7 +70,10 @@ export function Lobby({ games }: { games: GameCard[] }) {
   const name = draftName ?? storedName;
   const [joinCode, setJoinCode] = useState("");
   const [busy, setBusy] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  /** Tagged with where it came from, so it is drawn beside the thing that was clicked. */
+  const [error, setErrorState] = useState<{ at: "start" | "join"; message: string } | null>(null);
+  const setError = (message: string | null, at: "start" | "join" = "join") =>
+    setErrorState(message === null ? null : { at, message });
   /*
     Online sends a link to someone elsewhere; local puts both players on this
     keyboard. It changes what every card does, so it sits with the cards rather
@@ -92,11 +118,11 @@ export function Lobby({ games }: { games: GameCard[] }) {
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ gameId, seats }),
       });
-      const data = (await res.json()) as { code?: string; error?: string };
+      const data = await readJson<{ code?: string; error?: string }>(res);
       if (!res.ok || !data.code) throw new Error(data.error ?? "Could not start that game");
       router.push(`/r/${data.code}`);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Could not start that game");
+      setError(err instanceof Error ? err.message : "Could not start that game", "start");
       setBusy(null);
     }
   }
@@ -113,7 +139,7 @@ export function Lobby({ games }: { games: GameCard[] }) {
     try {
       const res = await fetch(`/api/rooms/${code}`);
       if (!res.ok) {
-        const data = (await res.json()) as { error?: string };
+        const data = await readJson<{ error?: string }>(res);
         throw new Error(data.error ?? "No room with that code");
       }
       router.push(`/r/${code}`);
@@ -333,6 +359,7 @@ export function Lobby({ games }: { games: GameCard[] }) {
               : `Nothing seats ${seats} players yet. Most of these games are duels — try 2P, or pick a game below that says otherwise.`}
           </p>
         ) : null}
+        {error?.at === "start" ? <ErrorNote message={error.message} /> : null}
       </section>
 
       {/* ---- 02 join ------------------------------------------------------- */}
@@ -357,15 +384,8 @@ export function Lobby({ games }: { games: GameCard[] }) {
             Six characters, from whoever started the room. Opening their link does the same thing.
           </p>
         </div>
+        {error?.at === "join" ? <ErrorNote message={error.message} /> : null}
       </section>
-
-      {error ? (
-        <p className="mt-10" role="alert">
-          <span className="inline-block bg-[var(--p0)] px-3 py-1.5 text-sm font-medium text-white">
-            {error}
-          </span>
-        </p>
-      ) : null}
 
       {/* ---- 03 account --------------------------------------------------- */}
       <section id="record" className="mt-24 scroll-mt-8" aria-labelledby="your-record">
