@@ -70,6 +70,10 @@ export type UseRoom = {
   fatal: string | null;
   sendMove: (move: unknown) => void;
   requestRematch: () => void;
+  /** Start a game with everyone here. Between games only. */
+  pickGame: (gameId: string) => void;
+  /** Back to choosing a game. Mid-game this abandons it. */
+  chooseAnother: () => void;
   /** Relay an opaque payload to the other seat. Used for WebRTC signalling. */
   sendSignal: (data: unknown) => void;
   /** Subscribe to signals from the other seat. Returns an unsubscribe. */
@@ -242,6 +246,19 @@ export function useRoom(code: string, name: string): UseRoom {
     send({ t: "rematch" });
   }, [send]);
 
+  const pickGame = useCallback(
+    (gameId: string) => {
+      setError(null);
+      if (!send({ t: "pick", gameId })) setError("Still reconnecting — try that again in a moment");
+    },
+    [send]
+  );
+
+  const chooseAnother = useCallback(() => {
+    setError(null);
+    send({ t: "choose" });
+  }, [send]);
+
   const sendSignal = useCallback(
     (data: unknown) => {
       // Dropped silently while reconnecting: signalling retries on its own and
@@ -258,5 +275,16 @@ export function useRoom(code: string, name: string): UseRoom {
     };
   }, []);
 
-  return { snapshot, connection, error, fatal, sendMove, requestRematch, sendSignal, onSignal };
+  return {
+    snapshot,
+    connection,
+    error,
+    fatal,
+    sendMove,
+    requestRematch,
+    pickGame,
+    chooseAnother,
+    sendSignal,
+    onSignal,
+  };
 }

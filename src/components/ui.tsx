@@ -2,7 +2,7 @@
 
 import type { ReactNode } from "react";
 import type { PlayerMeta, Seat } from "@/games/types";
-import { seatColor } from "@/games/types";
+import { seatColor, seatColorSoft } from "@/games/types";
 
 /**
  * Shared primitives for the "Werkbund" system. Game boards should build from
@@ -147,7 +147,7 @@ export function PlayerChip({
       className="flex min-w-0 items-center gap-2.5 border-2 px-3 py-2 transition-colors"
       style={{
         borderColor: "var(--ink)",
-        backgroundColor: active ? (seat === 0 ? "var(--p0-soft)" : "var(--p1-soft)") : "var(--card)",
+        backgroundColor: active ? seatColorSoft(seat) : "var(--card)",
       }}
     >
       <SeatMark seat={seat} size={12} hollow={!connected} />

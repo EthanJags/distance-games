@@ -2,22 +2,33 @@
 
 import Link from "next/link";
 import { Fragment, useMemo, useState, useSyncExternalStore } from "react";
+import { GamePlate } from "@/components/plates";
 import { Button, Eyebrow, Panel, PlayerChip, StatusLine, Wire } from "@/components/ui";
 import { RealtimeSurface } from "@/components/RealtimeSurface";
 import { getBoard } from "@/games/boards";
 import { getRealtimeGame } from "@/games/realtime";
 import type { RealtimeRecord } from "@/games/realtime-server";
-import { otherSeat, seatColor, type BoardProps } from "@/games/types";
+import { seatColor, type BoardProps } from "@/games/types";
 import { getPlayerId, getServerName, getStoredName, subscribeName, useRoom } from "@/lib/useRoom";
 
+/** What the chooser needs to draw a game. */
+export type SessionGame = {
+  id: string;
+  name: string;
+  tagline: string;
+  estMinutes: number;
+  seats: number[];
+};
+
 /**
- * The game-agnostic room shell. It owns identity, connection, presence, the
- * share panel, and the rematch flow — everything twelve games would otherwise
- * each reimplement. The only game-specific thing here is which Board renders.
+ * The game-agnostic session shell. It owns identity, connection, presence, the
+ * share panel, choosing a game, and the between-games flow — everything twelve
+ * games would otherwise each reimplement. The only game-specific thing here is
+ * which Board renders.
  */
-export function RoomClient({ code }: { code: string }) {
+export function RoomClient({ code, games }: { code: string; games: SessionGame[] }) {
   const storedName = useSyncExternalStore(subscribeName, getStoredName, getServerName);
-  return <ConnectedRoom code={code} name={storedName || "Player"} />;
+  return <ConnectedRoom code={code} games={games} name={storedName || "Player"} />;
 }
 
 function Shell({ code, children }: { code: string; children: React.ReactNode }) {
@@ -36,9 +47,27 @@ function Shell({ code, children }: { code: string; children: React.ReactNode }) 
   );
 }
 
-function ConnectedRoom({ code, name }: { code: string; name: string }) {
-  const { snapshot, connection, error, fatal, sendMove, requestRematch, sendSignal, onSignal } =
-    useRoom(code, name);
+function ConnectedRoom({
+  code,
+  games,
+  name,
+}: {
+  code: string;
+  games: SessionGame[];
+  name: string;
+}) {
+  const {
+    snapshot,
+    connection,
+    error,
+    fatal,
+    sendMove,
+    requestRematch,
+    pickGame,
+    chooseAnother,
+    sendSignal,
+    onSignal,
+  } = useRoom(code, name);
   const [copied, setCopied] = useState<"link" | "code" | null>(null);
 
   const shareUrl = useMemo(
@@ -62,11 +91,12 @@ function ConnectedRoom({ code, name }: { code: string; name: string }) {
         <Panel className="block-shadow mt-10 p-8 text-center">
           <h1 className="display text-3xl">{fatal}</h1>
           <p className="mx-auto mt-3 max-w-sm text-sm text-[var(--muted)]">
-            Rooms hold two players. Start your own and send the link to whoever you want to play.
+            A session holds up to four players. Start your own and send the link to whoever you
+            want to play.
           </p>
           <div className="mt-6 flex justify-center">
             <Link href="/">
-              <Button>Start a new game</Button>
+              <Button>Start a session</Button>
             </Link>
           </div>
         </Panel>
@@ -85,49 +115,60 @@ function ConnectedRoom({ code, name }: { code: string; name: string }) {
   }
 
   const mySeat = snapshot.seat;
+  const choosing = snapshot.gameId === null;
+
+  // The whole session: who is in it, and who is connected right now.
+  const members = snapshot.members
+    .map((player, seat) => ({ player, seat, here: snapshot.memberPresence[seat] === true }))
+    .filter((m): m is { player: NonNullable<typeof m.player>; seat: number; here: boolean } => m.player !== null);
+  const hereCount = members.filter((m) => m.here).length;
+  const alone = members.length < 2;
+
   /*
-    "The opponent" is only a thing in a duel. Past two seats the questions that
-    actually matter are how many chairs are still empty and who has dropped, so
-    those are computed for every seat and the duel wording is derived from them
-    rather than the other way round.
+    The current game's table. "The opponent" is only a thing in a duel; past
+    two seats what matters is who has dropped, so that is computed for every
+    seat and the duel wording falls out of it.
   */
-  const others = snapshot.players
+  const gameOthers = snapshot.players
     .map((player, seat) => ({ player, seat, here: snapshot.presence[seat] === true }))
     .filter((entry) => entry.seat !== mySeat);
-  const emptySeats = others.filter((o) => o.player === null).length;
-  const droppedOut = others.filter((o) => o.player !== null && !o.here);
-  const roomFull = emptySeats === 0;
-  const everyoneHere = roomFull && droppedOut.length === 0;
-  // Retained for the duel-only wire between two stations.
-  const bothConnected = everyoneHere;
-  const opponent = snapshot.seatCount === 2 ? snapshot.players[otherSeat(mySeat)] : null;
-  const Board = getBoard(snapshot.gameId) as React.ComponentType<BoardProps<unknown>> | undefined;
-  const realtimeGame = getRealtimeGame(snapshot.gameId);
+  const droppedOut = gameOthers.filter((o) => o.player !== null && !o.here);
+  const everyoneHere = droppedOut.length === 0;
+
+  const Board = snapshot.gameId
+    ? (getBoard(snapshot.gameId) as React.ComponentType<BoardProps<unknown>> | undefined)
+    : undefined;
+  const realtimeGame = snapshot.gameId ? getRealtimeGame(snapshot.gameId) : undefined;
 
   const iVoted = snapshot.rematchVotes.includes(getPlayerId());
-  const votedOthers = others.filter(
-    (o) => o.player !== null && snapshot.rematchVotes.includes(o.player.id)
+  const voters = members.filter(
+    (m) => m.seat !== mySeat && snapshot.rematchVotes.includes(m.player.id)
   );
-  const theyVoted = votedOthers.length > 0;
 
-  let status: string;
+  let status = "";
   let tone: "idle" | "active" | "good" | "error" = "idle";
 
-  if (snapshot.result.over) {
+  if (choosing) {
+    if (alone) status = "Waiting for someone to join.";
+    else if (snapshot.queued && hereCount < snapshot.queued.seats) {
+      const missing = snapshot.queued.seats - hereCount;
+      status = `${snapshot.queued.gameName} starts when ${missing} more ${missing === 1 ? "player arrives" : "players arrive"}.`;
+    } else {
+      status = "Pick a game — anyone can.";
+      tone = "active";
+    }
+  } else if (snapshot.result.over) {
     if (snapshot.result.winner === null) {
       status = "A draw.";
-    } else if (snapshot.result.winner === mySeat) {
+    } else if (snapshot.playing && snapshot.result.winner === mySeat) {
       status = "You win.";
       tone = "good";
     } else {
       const victor = snapshot.players[snapshot.result.winner];
       status = `${victor?.name ?? `Seat ${snapshot.result.winner + 1}`} wins.`;
     }
-  } else if (!roomFull) {
-    status =
-      emptySeats === 1
-        ? "Waiting for one more player."
-        : `Waiting for ${emptySeats} more players.`;
+  } else if (!snapshot.playing) {
+    status = `${snapshot.gameName} is under way. You're in the next game.`;
   } else if (droppedOut.length > 0) {
     const who = droppedOut.map((o) => o.player!.name).join(", ");
     status = `${who} lost connection — ${droppedOut.length === 1 ? "their seat is" : "their seats are"} held.`;
@@ -140,12 +181,9 @@ function ConnectedRoom({ code, name }: { code: string; name: string }) {
     tone = "active";
   } else if (snapshot.turnSeat !== null) {
     status = `${snapshot.players[snapshot.turnSeat]?.name ?? "Someone else"}'s move.`;
-  } else {
-    // Nobody holds the turn and the game didn't explain why — realtime games
-    // have no turns at all, and their stage carries its own HUD. Say nothing
-    // rather than inventing a turn that doesn't exist.
-    status = "";
   }
+  // Otherwise nobody holds the turn and the game didn't say why — realtime
+  // games have no turns, and their stage carries its own HUD. Say nothing.
 
   const played = snapshot.wins.reduce((a, b) => a + b, 0) + snapshot.draws;
 
@@ -153,22 +191,28 @@ function ConnectedRoom({ code, name }: { code: string; name: string }) {
     <Shell code={code}>
       <div className="mt-5">
         <div className="flex items-end justify-between gap-3">
-          <h1 className="display text-3xl leading-none">{snapshot.gameName}</h1>
+          <div className="min-w-0">
+            <Eyebrow>Session</Eyebrow>
+            <h1 className="display mt-1 text-3xl leading-none">
+              {snapshot.gameName ?? "Choose a game"}
+            </h1>
+          </div>
           {played > 0 ? (
-            /* The series, as two blocks of colour. Seat order, never rank order. */
+            /* The session's series, as blocks of colour. Seat order, never rank order. */
             <span className="tabular flex items-center gap-2 text-sm leading-none">
-              {snapshot.wins.map((w, seat) => (
+              {members.map((m) => (
                 <span
-                  key={seat}
+                  key={m.seat}
                   className="px-2 py-1"
+                  title={m.player.name}
                   style={{
-                    background: seatColor(seat),
+                    background: seatColor(m.seat),
                     // Seat 2 is the accent, which is far too light to carry
                     // white text; the rest are dark enough to need it.
-                    color: seat === 2 ? "var(--ink)" : "#fff",
+                    color: m.seat === 2 ? "var(--ink)" : "#fff",
                   }}
                 >
-                  {w}
+                  {snapshot.wins[m.seat] ?? 0}
                 </span>
               ))}
               {snapshot.draws > 0 ? <span className="eyebrow">{snapshot.draws} drawn</span> : null}
@@ -177,41 +221,40 @@ function ConnectedRoom({ code, name }: { code: string; name: string }) {
         </div>
 
         {/*
-          The stations, with the rule running between them. At two seats this is
-          the original layout exactly; beyond that the row wraps rather than
-          crushing four chips into a phone width, and the wire is dropped —
-          a line between four stations would draw a chain, which is the wrong
-          picture for a free-for-all.
+          The stations. In a duel, the rule runs between them as it always has;
+          beyond that the row wraps rather than crushing four chips into a phone
+          width, and the wire is dropped — a line between four stations would
+          draw a chain, which is the wrong picture for a free-for-all.
         */}
         <div className="mt-4 flex flex-wrap items-stretch gap-y-3">
-          {snapshot.players.map((player, seat) => (
-            <Fragment key={seat}>
-              {seat > 0 && snapshot.seatCount === 2 ? <Wire live={bothConnected} /> : null}
-              <div
-                className={
-                  snapshot.seatCount === 2
-                    ? "min-w-0 flex-1"
-                    : "min-w-0 basis-1/2 px-1 sm:basis-1/4"
-                }
-              >
-                <PlayerChip
-                  player={player}
-                  seat={seat}
-                  connected={snapshot.presence[seat] === true}
-                  isYou={mySeat === seat}
-                  active={!snapshot.result.over && snapshot.turnSeat === seat}
-                />
-              </div>
-            </Fragment>
-          ))}
+          {(alone ? [...members, null] : members).map((m, i) => {
+            const pair = members.length <= 2;
+            return (
+              <Fragment key={m?.seat ?? "open"}>
+                {i > 0 && pair ? <Wire live={members.length === 2 && hereCount === 2} /> : null}
+                <div className={pair ? "min-w-0 flex-1" : "min-w-0 basis-1/2 px-1 sm:basis-1/4"}>
+                  <PlayerChip
+                    player={m?.player ?? null}
+                    seat={m?.seat ?? members.length}
+                    connected={m?.here ?? false}
+                    isYou={m?.seat === mySeat}
+                    active={
+                      !choosing && !snapshot.result.over && m !== null && snapshot.turnSeat === m.seat
+                    }
+                  />
+                  {m && !choosing && m.seat >= snapshot.seatCount ? (
+                    <Eyebrow className="mt-1 block text-center">next game</Eyebrow>
+                  ) : null}
+                </div>
+              </Fragment>
+            );
+          })}
         </div>
       </div>
 
-      {!roomFull ? (
+      {alone ? (
         <Panel className="block-shadow mt-5 p-5">
-          <Eyebrow className="text-[var(--ink)]">
-            {snapshot.seatCount === 2 ? "Send this to your opponent" : "Send this to your players"}
-          </Eyebrow>
+          <Eyebrow className="text-[var(--ink)]">Send this to whoever you&apos;re playing</Eyebrow>
           <div className="mt-3 flex flex-wrap items-center gap-4">
             {/* The code is the one thing on this screen that must be read aloud. */}
             <span className="tabular bg-[var(--accent)] px-3 py-1.5 text-3xl leading-none tracking-[0.24em]">
@@ -227,10 +270,21 @@ function ConnectedRoom({ code, name }: { code: string; name: string }) {
             </div>
           </div>
           <p className="mt-4 text-sm text-[var(--muted)]">
-            They can open the link anywhere in the world, or type the code on the home page.
-            You&apos;ll both start as soon as they arrive.
+            One link for the whole session. Play as many games as you like — pick the next one
+            when this one ends, and the score carries over. Up to four can join.
           </p>
         </Panel>
+      ) : members.length < snapshot.members.length ? (
+        <div className="mt-3 flex flex-wrap items-center gap-2">
+          <Eyebrow>Room for {snapshot.members.length - members.length} more</Eyebrow>
+          <button
+            type="button"
+            onClick={() => copy("link")}
+            className="eyebrow press border-2 border-[var(--ink)] px-2 py-1 text-[var(--ink)] hover:bg-[var(--accent)]"
+          >
+            {copied === "link" ? "Link copied" : "Copy invite link"}
+          </button>
+        </div>
       ) : null}
 
       {status ? (
@@ -246,9 +300,24 @@ function ConnectedRoom({ code, name }: { code: string; name: string }) {
       ) : null}
 
       <div className="mt-4">
-        {realtimeGame ? (
+        {choosing ? (
+          <Chooser
+            games={games}
+            players={hereCount}
+            disabled={alone || connection !== "open"}
+            queued={snapshot.queued?.gameId ?? null}
+            onPick={pickGame}
+          />
+        ) : !snapshot.playing ? (
+          <Panel className="p-6 text-center text-sm text-[var(--muted)]">
+            You joined partway through. When this game ends you&apos;ll be dealt into the next one.
+          </Panel>
+        ) : realtimeGame ? (
           // Played peer-to-peer: the server only ever learns who won.
           <RealtimeSurface
+            // A fresh surface per game, so a realtime game picked after another
+            // never inherits the last one's connection or world.
+            key={`${snapshot.gameId}:${(snapshot.view as RealtimeRecord).round}`}
             game={realtimeGame}
             record={snapshot.view as RealtimeRecord}
             seat={mySeat}
@@ -262,6 +331,7 @@ function ConnectedRoom({ code, name }: { code: string; name: string }) {
           />
         ) : Board ? (
           <Board
+            key={snapshot.gameId}
             view={snapshot.view}
             seat={mySeat}
             isMyTurn={snapshot.isMyTurn && everyoneHere && !snapshot.result.over}
@@ -285,18 +355,96 @@ function ConnectedRoom({ code, name }: { code: string; name: string }) {
         </div>
       ) : null}
 
-      {snapshot.result.over ? (
+      {!choosing && snapshot.result.over ? (
         <div className="mt-6 flex flex-col items-center gap-3">
-          <Button onClick={requestRematch} disabled={iVoted}>
-            {iVoted ? "Waiting for your opponent…" : "Play again"}
-          </Button>
-          {theyVoted && !iVoted ? (
+          <div className="flex flex-wrap justify-center gap-3">
+            <Button onClick={requestRematch} disabled={iVoted}>
+              {iVoted ? "Waiting for the others…" : `Play ${snapshot.gameName} again`}
+            </Button>
+            <Button variant="ghost" onClick={chooseAnother}>
+              Choose another game
+            </Button>
+          </div>
+          {voters.length > 0 && !iVoted ? (
             <span className="bg-[var(--accent)] px-2.5 py-1 text-sm font-medium">
-              {opponent?.name ?? "Your opponent"} wants a rematch.
+              {voters.map((v) => v.player.name).join(", ")}{" "}
+              {voters.length === 1 ? "wants" : "want"} to play again.
             </span>
           ) : null}
         </div>
       ) : null}
+
+      {!choosing && !snapshot.result.over && snapshot.playing ? (
+        <div className="mt-8 flex justify-center">
+          <button
+            type="button"
+            onClick={chooseAnother}
+            className="eyebrow text-[var(--muted)] underline-offset-4 hover:text-[var(--ink)] hover:underline"
+          >
+            End this game and choose another
+          </button>
+        </div>
+      ) : null}
     </Shell>
+  );
+}
+
+/**
+ * The shelf, inside a session. Every game is listed; the ones that cannot seat
+ * this many people say so instead of vanishing, because here the count is
+ * something that changes — the next arrival may well unlock them.
+ */
+function Chooser({
+  games,
+  players,
+  disabled,
+  queued,
+  onPick,
+}: {
+  games: SessionGame[];
+  players: number;
+  disabled: boolean;
+  queued: string | null;
+  onPick: (gameId: string) => void;
+}) {
+  const sorted = [...games].sort(
+    (a, b) => Number(b.seats.includes(players)) - Number(a.seats.includes(players))
+  );
+  return (
+    <ul className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+      {sorted.map((game, i) => {
+        const fits = game.seats.includes(players);
+        return (
+          <li key={game.id}>
+            <button
+              type="button"
+              onClick={() => onPick(game.id)}
+              disabled={disabled || !fits}
+              className="press group block-shadow flex h-full w-full flex-col border-2 border-[var(--ink)]
+                         bg-[var(--card)] text-left hover:bg-[var(--accent-soft)]
+                         disabled:opacity-45 disabled:shadow-none disabled:hover:bg-[var(--card)]"
+            >
+              <span className="block border-b-2 border-[var(--ink)]">
+                <GamePlate id={game.id} index={i} />
+              </span>
+              <span className="flex flex-1 flex-col p-4">
+                <span className="display text-[1.25rem] leading-none">{game.name}</span>
+                <span className="eyebrow mt-2 text-[var(--ink)]">{game.tagline}</span>
+                <span className="mt-4 flex items-center justify-between border-t-2 border-[var(--ink)] pt-2.5">
+                  <span className="eyebrow tabular">~{game.estMinutes} min</span>
+                  <span className="eyebrow text-[var(--ink)]">
+                    {queued === game.id
+                      ? "Up next"
+                      : fits
+                        ? "Play →"
+                        : `${game.seats.join("/")} players`}
+                  </span>
+                </span>
+              </span>
+            </button>
+          </li>
+        );
+      })}
+    </ul>
   );
 }

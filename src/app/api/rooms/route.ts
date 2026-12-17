@@ -6,32 +6,40 @@ import { getStore, STORE_DOWN } from "@/server/store";
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
-/** Creates a room and returns its share code. */
+/**
+ * Opens a session and returns its share code.
+ *
+ * With no body, or no `gameId`, the session opens with nothing chosen and the
+ * players pick once they are in. With a `gameId` it opens with that game
+ * queued, to start by itself once `seats` people (default 2) have arrived.
+ */
 export async function POST(request: Request) {
-  let gameId: string;
-  let seatCount: number;
+  let queued: { gameId: string; seats: number } | null = null;
   try {
-    const body = (await request.json()) as { gameId?: unknown; seats?: unknown };
-    gameId = String(body.gameId ?? "");
-    // Absent means the two-player default, so older clients keep working.
-    seatCount = body.seats === undefined ? 2 : Number(body.seats);
+    const text = await request.text();
+    const body = (text ? JSON.parse(text) : {}) as { gameId?: unknown; seats?: unknown };
+    if (body.gameId !== undefined && body.gameId !== null && body.gameId !== "") {
+      queued = {
+        gameId: String(body.gameId),
+        // Absent means the two-player default, so older clients keep working.
+        seats: body.seats === undefined ? 2 : Number(body.seats),
+      };
+    }
   } catch {
     return Response.json({ error: "Invalid request body" }, { status: 400 });
   }
 
-  const game = getGame(gameId);
-  if (!game) {
-    return Response.json({ error: "Unknown game" }, { status: 400 });
-  }
-
-  // Checked here rather than trusted from the client: the seat count fixes the
-  // room's shape for its whole life, and a bad one would seat players in a game
-  // that cannot deal them in.
-  if (!Number.isInteger(seatCount) || !supportsSeats(game, seatCount)) {
-    return Response.json(
-      { error: `${game.name} cannot be played by ${seatCount}` },
-      { status: 400 }
-    );
+  if (queued) {
+    const game = getGame(queued.gameId);
+    if (!game) return Response.json({ error: "Unknown game" }, { status: 400 });
+    // Checked here rather than trusted from the client: a queued game that
+    // cannot seat that many would wait forever.
+    if (!Number.isInteger(queued.seats) || !supportsSeats(game, queued.seats)) {
+      return Response.json(
+        { error: `${game.name} cannot be played by ${queued.seats}` },
+        { status: 400 }
+      );
+    }
   }
 
   const store = getStore();
@@ -41,7 +49,7 @@ export async function POST(request: Request) {
     for (let attempt = 0; attempt < 8; attempt++) {
       const code = generateCode();
       if (await store.get(code)) continue;
-      await store.create(createRoom(code, gameId, seatCount));
+      await store.create(createRoom(code, queued));
       return Response.json({ code });
     }
   } catch (err) {

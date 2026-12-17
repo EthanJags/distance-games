@@ -88,17 +88,23 @@ function outcomeFor(seat: Seat, winner: Seat | null): Outcome {
 export async function recordGameResult(room: Room, winner: Seat | null): Promise<void> {
   if (!hasDatabase()) return;
 
-  const gameNumber = room.wins[0] + room.wins[1] + room.draws;
-  const rows = ([0, 1] as Seat[])
+  if (room.gameId === null) return;
+  const gameId = room.gameId;
+  const gameNumber = room.wins.reduce((a, b) => a + b, 0) + room.draws;
+  const seats = Array.from({ length: room.seatCount }, (_, seat) => seat);
+  const rows = seats
     .map((seat) => {
       const player = room.players[seat];
       if (!player?.userId) return null;
-      const opponent = room.players[seat === 0 ? 1 : 0];
+      // One name for the column: the other player in a duel, everyone else
+      // joined up at a bigger table.
+      const others = seats.filter((s) => s !== seat).map((s) => room.players[s]?.name);
+      const opponentName = others.filter(Boolean).join(", ") || null;
       return {
         userId: player.userId,
         seat,
         outcome: outcomeFor(seat, winner),
-        opponentName: opponent?.name ?? null,
+        opponentName,
       };
     })
     .filter((r) => r !== null);
@@ -115,7 +121,7 @@ export async function recordGameResult(room: Room, winner: Seat | null): Promise
              (user_id, room_code, game_id, game_number, seat, outcome, opponent_name)
            values ($1, $2, $3, $4, $5, $6, $7)
            on conflict (user_id, room_code, game_number) do nothing`,
-          [row.userId, room.code, room.gameId, gameNumber, row.seat, row.outcome, row.opponentName]
+          [row.userId, room.code, gameId, gameNumber, row.seat, row.outcome, row.opponentName]
         )
       )
     );

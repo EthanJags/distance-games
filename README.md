@@ -1,7 +1,10 @@
 # Distance Games
 
-Two-player games over WebSockets. Share a link or a six-character code and play
-with someone anywhere in the world, in real time.
+Games over WebSockets for two to four players. Start a session, share its link
+or six-character code, and play game after game with people anywhere in the
+world, in real time. A session isn't tied to one game: anyone in it picks the
+next one, the scoreboard carries across, and someone who arrives mid-game is
+dealt into the next.
 
 **Live:** https://distance-games.vercel.app
 

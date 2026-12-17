@@ -1,11 +1,13 @@
 import { getGame } from "@/games/registry";
 import type { GameDef, Seat } from "@/games/types";
 import {
+  backToChoosing,
+  inGame,
   normalizeCode,
   recordResult,
   seatOf,
   seatPlayer,
-  startRematch,
+  startGame,
   type Room,
 } from "@/lib/room";
 import { recordGameResult } from "./history";
@@ -44,35 +46,94 @@ function cleanName(input: unknown): string {
   return (name || "Player").slice(0, MAX_NAME_LENGTH);
 }
 
+/** Ids of the seated players whose connection is live right now. */
+async function presentIds(room: Room): Promise<Set<string>> {
+  const ids = room.players.map((p) => p?.id ?? "__none__");
+  const flags = await getStore().presence(room.code, ids);
+  return new Set(room.players.flatMap((p, i) => (p !== null && flags[i] ? [p.id] : [])));
+}
+
 async function buildSnapshot(room: Room, seat: Seat): Promise<RoomSnapshot> {
-  const game = getGame(room.gameId) as GameDef | undefined;
-  if (!game) throw new Error(`Unknown game ${room.gameId}`);
+  const game = room.gameId === null ? null : (getGame(room.gameId) as GameDef | undefined);
+  if (game === undefined) throw new Error(`Unknown game ${room.gameId}`);
 
   const store = getStore();
-  const ids = room.players.map((p) => p?.id ?? "");
   const flags = await store.presence(
     room.code,
-    ids.map((id) => id || "__none__")
+    room.players.map((p) => p?.id ?? "__none__")
   );
+  const memberPresence = room.players.map((p, i) => p !== null && flags[i] === true);
+  const queuedGame = room.queued ? getGame(room.queued.gameId) : undefined;
 
-  return {
+  const base = {
     code: room.code,
-    gameId: room.gameId,
-    gameName: game.name,
     seat,
-    seatCount: room.seatCount,
-    players: room.players,
-    presence: room.players.map((p, i) => p !== null && flags[i] === true),
-    view: game.view(room.state, seat),
-    isMyTurn: game.currentPlayer(room.state) === seat,
-    turnSeat: game.currentPlayer(room.state),
-    result: game.result(room.state),
-    status: game.statusFor ? (game.statusFor(room.state, seat) ?? null) : null,
+    members: room.players,
+    memberPresence,
+    queued:
+      room.queued && queuedGame
+        ? { gameId: room.queued.gameId, gameName: queuedGame.name, seats: room.queued.seats }
+        : null,
     wins: room.wins,
     draws: room.draws,
     rematchVotes: room.rematchVotes,
     version: room.version,
   };
+
+  if (game === null) {
+    return {
+      ...base,
+      gameId: null,
+      gameName: null,
+      playing: true,
+      players: [],
+      presence: [],
+      seatCount: 0,
+      view: null,
+      isMyTurn: false,
+      turnSeat: null,
+      result: { over: false },
+      status: null,
+    };
+  }
+
+  const playing = inGame(room, seat);
+  const turnSeat = game.currentPlayer(room.state);
+  return {
+    ...base,
+    gameId: game.id,
+    gameName: game.name,
+    playing,
+    players: room.players.slice(0, room.seatCount),
+    presence: memberPresence.slice(0, room.seatCount),
+    seatCount: room.seatCount,
+    // Someone watching gets no view at all: every view is some seat's view, and
+    // in a game with hidden information that would show them a hand.
+    view: playing ? game.view(room.state, seat) : null,
+    isMyTurn: playing && turnSeat === seat,
+    turnSeat,
+    result: game.result(room.state),
+    status: playing && game.statusFor ? (game.statusFor(room.state, seat) ?? null) : null,
+  };
+}
+
+/**
+ * Starts a queued game once enough people are here. Called after every join;
+ * does nothing until the count is reached, and nothing at all once someone has
+ * picked a game by hand.
+ */
+async function startQueued(code: string): Promise<void> {
+  const store = getStore();
+  const before = await store.get(code);
+  if (!before?.queued || before.gameId !== null) return;
+  const present = await presentIds(before);
+  if (present.size < before.queued.seats) return;
+
+  const outcome = await store.mutate(code, (room) => {
+    if (!room.queued || room.gameId !== null) return { ok: false, error: "nothing queued" };
+    return startGame(room, room.queued.gameId, present);
+  });
+  if (outcome.ok) await store.publish(code);
 }
 
 /**
@@ -114,7 +175,7 @@ export function handleConnection(
           send({ t: "error", message: "That room no longer exists", fatal: true });
           return;
         }
-        if (!getGame(room.gameId)) {
+        if (room.gameId !== null && !getGame(room.gameId)) {
           // This instance doesn't know that game — an old build still serving
           // sockets during a rollout, most likely. Say so: swallowing it leaves
           // the client on "Connecting…" forever with no way to find out why.
@@ -182,9 +243,12 @@ export function handleConnection(
       send({ t: "signal", from, data });
     });
 
-    // Tell the opponent we're here, then render our own view.
+    // Tell the others we're here, then render our own view.
     await store.publish(code);
     await pushSnapshot();
+
+    // The arrival a queued game was waiting for.
+    await startQueued(code);
 
     // Catches a peer that vanished without a clean close (crash, lost network).
     presenceTimer = setInterval(() => {
@@ -221,6 +285,9 @@ export function handleConnection(
     let endedWith: { winner: Seat | null } | null = null;
 
     const outcome = await store.mutate(code, (room) => {
+      endedWith = null;
+      if (room.gameId === null) return { ok: false, error: "Pick a game first" };
+      if (!inGame(room, mySeat)) return { ok: false, error: "You're watching this one — you'll be in the next game" };
       const game = getGame(room.gameId) as GameDef | undefined;
       if (!game) return { ok: false, error: "Unknown game" };
 
@@ -232,7 +299,6 @@ export function handleConnection(
 
       // Record the scoreboard exactly once, on the transition into "over".
       const after = game.result(applied.state);
-      endedWith = null;
       if (!wasOver && after.over) {
         next = recordResult(next, after.winner);
         next.rematchVotes = [];
@@ -259,28 +325,84 @@ export function handleConnection(
     }
   }
 
+  /** True when the session is free to start something: choosing, or the game is over. */
+  function canStart(room: Room): boolean {
+    if (room.gameId === null) return true;
+    const game = getGame(room.gameId) as GameDef | undefined;
+    return !game || game.result(room.state).over;
+  }
+
+  /**
+   * Same game again, once everyone here has asked. Anyone who arrived during
+   * the last game is dealt in, so their vote counts too.
+   */
   async function handleRematch() {
     if (!code || seat === null || !playerId) return;
     const id = playerId;
+    const before = await store.get(code);
+    if (!before) return;
+    const present = await presentIds(before);
+    present.add(id);
 
     const outcome = await store.mutate(code, (room) => {
-      const game = getGame(room.gameId) as GameDef | undefined;
-      if (!game) return { ok: false, error: "Unknown game" };
-      if (!game.result(room.state).over) {
-        return { ok: false, error: "Finish this game first" };
-      }
+      if (room.gameId === null) return { ok: false, error: "Pick a game first" };
+      if (!canStart(room)) return { ok: false, error: "Finish this game first" };
 
       const votes = room.rematchVotes.includes(id)
         ? room.rematchVotes
         : [...room.rematchVotes, id];
 
-      const seatedIds = room.players.filter((p) => p !== null).map((p) => p!.id);
-      const everyoneAgreed = seatedIds.every((pid) => votes.includes(pid));
+      const here = room.players.filter((p) => p !== null && present.has(p.id)).map((p) => p!.id);
+      const everyoneAgreed = here.every((pid) => votes.includes(pid));
+      if (!everyoneAgreed) return { ok: true, room: { ...room, rematchVotes: votes } };
 
-      if (everyoneAgreed) return { ok: true, room: startRematch({ ...room, rematchVotes: votes }) };
-      return { ok: true, room: { ...room, rematchVotes: votes } };
+      return startGame(room, room.gameId, present);
     });
 
+    if (!outcome.ok) {
+      send({ t: "error", message: outcome.error });
+      return;
+    }
+    await store.publish(code);
+  }
+
+  /** Starts a game with everyone here. Anyone seated may, between games. */
+  async function handlePick(gameId: unknown) {
+    if (!code || seat === null || !playerId) return;
+    if (typeof gameId !== "string" || !getGame(gameId)) {
+      send({ t: "error", message: "Unknown game" });
+      return;
+    }
+    const before = await store.get(code);
+    if (!before) return;
+    const present = await presentIds(before);
+    present.add(playerId);
+
+    const outcome = await store.mutate(code, (room) => {
+      if (!canStart(room)) return { ok: false, error: "Finish this game first" };
+      return startGame(room, gameId, present);
+    });
+    if (!outcome.ok) {
+      send({ t: "error", message: outcome.error });
+      return;
+    }
+    await store.publish(code);
+  }
+
+  /**
+   * Back to choosing. Between games anyone may; mid-game only someone playing
+   * it, so a person watching cannot end a game they are not in.
+   */
+  async function handleChoose() {
+    if (!code || seat === null) return;
+    const mySeat = seat;
+    const outcome = await store.mutate(code, (room) => {
+      if (room.gameId === null) return { ok: true, room };
+      if (!canStart(room) && !inGame(room, mySeat)) {
+        return { ok: false, error: "Only the players can end a game in progress" };
+      }
+      return { ok: true, room: backToChoosing(room) };
+    });
     if (!outcome.ok) {
       send({ t: "error", message: outcome.error });
       return;
@@ -313,6 +435,12 @@ export function handleConnection(
             break;
           case "rematch":
             await handleRematch();
+            break;
+          case "pick":
+            await handlePick(message.gameId);
+            break;
+          case "choose":
+            await handleChoose();
             break;
           case "signal":
             await handleSignal(message.data);
