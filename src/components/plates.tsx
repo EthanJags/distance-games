@@ -582,6 +582,28 @@ function ChessPlate() {
   );
 }
 
+function PokerPlate() {
+  // Two hole cards, one hollow and one solid, fanned over a stack of chips in
+  // three seats' colours. The yellow is the bet going in.
+  return (
+    <Plate>
+      <g transform="rotate(-10 58 46)">
+        <rect x="34" y="16" width="34" height="50" fill={PAPER} stroke={INK} strokeWidth="3.5" />
+        <path d="M 51 32 L 59 42 L 51 52 L 43 42 Z" fill="none" stroke={INK} strokeWidth="3" />
+      </g>
+      <g transform="rotate(8 80 46)">
+        <rect x="62" y="18" width="34" height="50" fill="var(--card)" stroke={INK} strokeWidth="3.5" />
+        <path d="M 79 33 C 88 41 88 50 79 50 C 70 50 70 41 79 33 Z" fill={INK} />
+        <rect x="77.5" y="48" width="3" height="7" fill={INK} />
+      </g>
+      <circle cx="124" cy="68" r="11" fill={RED} stroke={INK} strokeWidth="3" />
+      <circle cx="124" cy="56" r="11" fill={BLUE} stroke={INK} strokeWidth="3" />
+      <circle cx="124" cy="44" r="11" fill={YELLOW} stroke={INK} strokeWidth="3" />
+      <rect x="0" y="82" width="160" height="8" fill={INK} />
+    </Plate>
+  );
+}
+
 /** Fallback for a game registered without a plate of its own. */
 function GenericPlate({ index }: { index: number }) {
   const color = [RED, BLUE, YELLOW][index % 3];
@@ -609,6 +631,7 @@ const PLATES: Record<string, () => React.JSX.Element> = {
   bomber: BomberPlate,
   soccer: SoccerPlate,
   chess: ChessPlate,
+  poker: PokerPlate,
 };
 
 export function GamePlate({ id, index }: { id: string; index: number }) {

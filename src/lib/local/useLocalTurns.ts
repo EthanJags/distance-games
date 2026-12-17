@@ -30,6 +30,14 @@ export type LocalTurns = {
   botThinking: boolean;
   /** Whose go it is — from the engine when it knows, else the manual holder. */
   seat: Seat;
+  /**
+   * The seat the screen is drawn for. In pass-and-play that is whoever has the
+   * go; against bots it is always the one human, so a bot's turn never shows
+   * the bot's cards.
+   */
+  viewer: Seat;
+  /** True when the person at the screen may move now. */
+  canMove: boolean;
   view: unknown;
   result: GameResult;
   error: string | null;
@@ -70,6 +78,13 @@ export function useLocalTurns(
   const seat: Seat = engineSeat ?? heldSeat;
   const result = game.result(state);
 
+  // One human against bots: nobody else shares the screen, so there is never a
+  // device to pass and never a reason to show any view but theirs.
+  const humans = Array.from({ length: playerCount }, (_, i) => i).filter((s) => !botSeats.includes(s));
+  const soloSeat: Seat | null = humans.length === 1 ? humans[0] : null;
+  const viewer: Seat = soloSeat ?? seat;
+  const canMove = !result.over && (soloSeat === null || seat === soloSeat);
+
   /*
     Ask the engine whether it keeps secrets. Comparing the two projections of
     the current state is exact where a per-game flag would be a thing to forget:
@@ -92,6 +107,11 @@ export function useLocalTurns(
 
   const sendMove = useCallback(
     (move: unknown) => {
+      // Without this a click during the bot's think would be played as the bot.
+      if (soloSeat !== null && seat !== soloSeat) {
+        setError("Wait for your turn");
+        return;
+      }
       const outcome = game.applyMove(state, seat, move);
       if (!outcome.ok) {
         setError(outcome.error);
@@ -104,7 +124,7 @@ export function useLocalTurns(
       // a game that hides something. Dots & Boxes keeps the turn on a closed
       // box, so this correctly stays out of the way there.
       const after = game.currentPlayer(outcome.state);
-      if (after !== null && after !== seat && !game.result(outcome.state).over) {
+      if (soloSeat === null && after !== null && after !== seat && !game.result(outcome.state).over) {
         let secret: boolean;
         try {
           const first = JSON.stringify(game.view(outcome.state, 0));
@@ -117,7 +137,7 @@ export function useLocalTurns(
         if (secret) setCovered(true);
       }
     },
-    [game, seat, state, playerCount]
+    [game, seat, state, playerCount, soloSeat]
   );
 
   /*
@@ -155,8 +175,8 @@ export function useLocalTurns(
   const passDevice = useCallback(() => {
     setHeldSeat((s) => nextSeat(s, playerCount));
     setError(null);
-    if (hidesInformation) setCovered(true);
-  }, [hidesInformation, playerCount]);
+    if (hidesInformation && soloSeat === null) setCovered(true);
+  }, [hidesInformation, playerCount, soloSeat]);
 
   const playAgain = useCallback(() => {
     const nextRound = round + 1;
@@ -172,7 +192,9 @@ export function useLocalTurns(
     state,
     botThinking: isBot && !result.over && !covered,
     seat,
-    view: game.view(state, seat),
+    viewer,
+    canMove,
+    view: game.view(state, viewer),
     result,
     error,
     handingOver: covered,

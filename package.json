@@ -12,7 +12,8 @@
     "e2e": "node --env-file-if-exists=.env.local --import tsx scripts/e2e.ts",
     "bot": "node --env-file-if-exists=.env.local --import tsx scripts/bot.ts",
     "sim": "node --env-file-if-exists=.env.local --import tsx scripts/sim-check.ts",
-    "auth": "node --env-file-if-exists=.env.local --import tsx scripts/auth-check.ts"
+    "auth": "node --env-file-if-exists=.env.local --import tsx scripts/auth-check.ts",
+    "poker": "node --import tsx scripts/poker-check.ts"
   },
   "dependencies": {
     "@vercel/functions": "^3.7.6",
