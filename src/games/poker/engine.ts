@@ -91,6 +91,11 @@ export type PokerState = {
    */
   acted: boolean[];
   toAct: PlayerIndex | null;
+  /** Each seat's last action this street — "Check", "Raise 80" — or null. */
+  lastAction: (string | null)[];
+  /** Who posted the blinds this hand. */
+  sbSeat: PlayerIndex;
+  bbSeat: PlayerIndex;
   /** The most recent actions, oldest first, for the table's ticker. */
   log: string[];
   lastHand: HandSummary | null;
@@ -168,6 +173,7 @@ function dealHand(state: PokerState, hand: number, button: PlayerIndex): void {
   state.bets = new Array(n).fill(0);
   state.totals = new Array(n).fill(0);
   state.acted = new Array(n).fill(false);
+  state.lastAction = new Array(n).fill(null);
   state.board = [];
   state.street = "preflop";
 
@@ -188,6 +194,8 @@ function dealHand(state: PokerState, hand: number, button: PlayerIndex): void {
   const bbSeat = nextSeatWith(state, sbSeat, (s) => state.dealt[s])!;
   post(state, sbSeat, sb);
   post(state, bbSeat, bb);
+  state.sbSeat = sbSeat;
+  state.bbSeat = bbSeat;
   state.toMatch = bb;
   state.minRaise = bb;
   state.log = [
@@ -237,6 +245,8 @@ function finishRound(state: PokerState): void {
     state.toMatch = 0;
     state.minRaise = state.bb;
     state.acted = new Array(state.players).fill(false);
+    // A fold or an all-in still says so; anything else was this street's news.
+    state.lastAction = state.lastAction.map((a) => (a === "Fold" || a === "All in" ? a : null));
     if (!runOut) break;
   }
 
@@ -382,6 +392,7 @@ function copy(state: PokerState): PokerState {
     bets: [...state.bets],
     totals: [...state.totals],
     acted: [...state.acted],
+    lastAction: [...(state.lastAction ?? [])],
     log: [...state.log],
   };
 }
@@ -408,6 +419,9 @@ export function createPoker(firstPlayer: PlayerIndex, playerCount: number, seeds
     minRaise: 0,
     acted: [],
     toAct: null,
+    lastAction: [],
+    sbSeat: 0,
+    bbSeat: 0,
     log: [],
     lastHand: null,
     winner: null,
@@ -429,15 +443,18 @@ export function applyPoker(state: PokerState, player: PlayerIndex, move: PokerAc
   switch (move.type) {
     case "fold":
       next.folded[player] = true;
+      next.lastAction[player] = "Fold";
       next.log.push(`${who} folds`);
       break;
     case "check":
       if (!options.canCheck) return { ok: false, error: `There is ${options.callCost} to call` };
+      next.lastAction[player] = "Check";
       next.log.push(`${who} checks`);
       break;
     case "call": {
       if (options.callCost === 0) return { ok: false, error: "Nothing to call — check instead" };
       post(next, player, options.callCost);
+      next.lastAction[player] = next.stacks[player] === 0 ? "All in" : `Call ${options.callCost}`;
       next.log.push(
         `${who} calls ${options.callCost}${next.stacks[player] === 0 ? " — all in" : ""}`
       );
@@ -460,6 +477,7 @@ export function applyPoker(state: PokerState, player: PlayerIndex, move: PokerAc
       }
       next.toMatch = to;
       const allIn = next.stacks[player] === 0 ? " — all in" : "";
+      next.lastAction[player] = allIn ? "All in" : opening ? `Bet ${to}` : `Raise ${to}`;
       next.log.push(`${who} ${opening ? "bets" : "raises to"} ${to}${allIn}`);
       break;
     }
